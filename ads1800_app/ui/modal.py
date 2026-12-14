@@ -32,6 +32,8 @@ from ads1800_app.ui.modal_navigation import ModalNavigation
 from ads1800_app.ui.modal_configuration import build_settings, populate_channel_info
 from ads1800_app.ui.modal_style import modal_font
 from ads1800_app.ui import sounds
+from ads1800_app.ui.modal_review import (build_history_actions, configure_processing, fill_history,
+                                         refresh_actions)
 
 
 # Acquisition values edited in the form and determined by the assistant.
@@ -208,6 +210,9 @@ class ModalApp(QMainWindow):
         frf_row.addWidget(self.sensor)
         frf_row.addStretch()
         self.trigger_button = self.button('Configurar trigger…', self.configure_trigger, frf_row)
+        self.processing_button = self.button('Tratamento dos sinais…', lambda: configure_processing(self), frf_row)
+        self.processing_button.setToolTip('Filtro, janelas e meta de médias; reprocessa as batidas já salvas. '
+                                           'Durante a aquisição, cancele a espera do trigger antes.')
         self.leave_button = self.button('Sair do ensaio', self.leave_session, frf_row)
         layout.addLayout(frf_row)
         self.status.setWordWrap(True)
@@ -227,6 +232,7 @@ class ModalApp(QMainWindow):
         self.history.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.history.cellClicked.connect(self.inspect)
         side.addWidget(self.history)
+        build_history_actions(self, side)
         self.folder = QLabel('Os sinais de cada batida serão salvos automaticamente.')
         self.folder.setWordWrap(True)
         self.folder.setMinimumWidth(0)
@@ -749,10 +755,7 @@ class ModalApp(QMainWindow):
                 self.status.setText('Captura indisponível; use Sair do ensaio.')
 
     def update_history(self):
-        self.history.setRowCount(len(self.session.records))
-        for row, record in enumerate(self.session.records):
-            for col, value in enumerate([record['point'], record['status'], f"{record['peak_N']:.3g}", '; '.join(record['issues']) or 'Sem alertas']):
-                self.history.setItem(row, col, QTableWidgetItem(value))
+        fill_history(self)
 
     def review(self, accept):
         if self.pending is None:
@@ -899,6 +902,7 @@ class ModalApp(QMainWindow):
         self.sensor.setEnabled(self.session is not None and not self.busy)
         self.accept_button.setEnabled(self.pending is not None and not self.busy)
         self.reject_button.setEnabled(self.pending is not None and not self.busy)
+        refresh_actions(self)
         self.post.refresh(running, self.busy)
 
     def closeEvent(self, event):

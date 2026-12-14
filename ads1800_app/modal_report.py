@@ -71,10 +71,10 @@ def generate_report(session, result, path, identification='MISO', reference=0):
             ['Mínimo de batidas por ponto', result['settings']['min_hits']],
         ]), '<h2>2. Geometria e pontos</h2>',
         '<p>Coordenadas XY em metros. Os graus de liberdade medidos são em Z. Posições dos sensores não representam apoios.</p>',
-        table(['Ponto de impacto', 'X [m]', 'Y [m]', 'Usado no ajuste', 'Aceitas / rejeitadas / pendentes'],
+        table(['Ponto de impacto', 'X [m]', 'Y [m]', 'Usado no ajuste', 'Aceitas / rejeitadas / desabilitadas / pendentes'],
               [[name, number(x), number(y), 'Sim' if name in used_points else 'Não',
                 ' / '.join(str(sum(r['point'] == name and r['status'] == state for r in session.records))
-                           for state in ['aceita', 'rejeitada', 'pendente'])] for name, x, y in c.points]),
+                           for state in ['aceita', 'rejeitada', 'desabilitada', 'pendente'])] for name, x, y in c.points]),
         table(['Acelerômetro', 'Canal', 'X [m]', 'Y [m]', 'Fator SI', 'Usado no ajuste'],
               [[s['name'], s['channel']+1, *map(number, s['position']), number(s['factor']),
                 'Sim' if identification == 'MIMO' or i == reference else 'Não'] for i, s in enumerate(c.sensors)]),

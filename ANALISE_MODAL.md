@@ -69,6 +69,42 @@ aceitação. A mudança recalcula as médias e atualiza os arquivos. Para um nov
 ensaio, a configuração é feita na primeira aba. Configurações JSON podem ser
 salvas separadamente e carregadas após conectar, para conferir canais e taxa.
 
+### Seleção, desabilitação e exclusão de batidas
+
+A lista de capturas aceita seleção múltipla: **Ctrl + clique** alterna linhas e
+**Shift + clique** seleciona um intervalo. **Selecionar do ponto atual** marca todas
+as capturas do ponto escolhido. As ações valem para todas as linhas selecionadas:
+
+| Ação | Efeito |
+|---|---|
+| **Aceitar selecionadas** | Inclui nas médias do ponto (também reativa batidas desabilitadas). |
+| **Rejeitar selecionadas** | Batida considerada ruim: fora das médias, mantida no ensaio. |
+| **Desabilitar selecionadas** | Retira das médias sem julgar a qualidade, por exemplo para testar o efeito na coerência. Aparece em cinza/itálico. |
+| **Excluir selecionadas…** | Após confirmação, remove do ensaio. Os arquivos `impacto_*.npz` são movidos para a subpasta `excluidas/` (não são apagados) e a exclusão é registrada em `session.json` (`deleted_captures`). |
+
+Cada ação recalcula as médias, a coerência e os arquivos `frf_ponto_*.csv`, e invalida
+o pós-processamento exibido. As cores da lista indicam o estado (verde aceita, vermelho
+rejeitada, cinza desabilitada, amarelo pendente). As ações ficam bloqueadas apenas
+enquanto um registro está sendo capturado após o trigger. Os botões **Aceitar/Rejeitar
+batida** do topo continuam servindo à batida recém-capturada.
+
+### Alterar o tratamento dos sinais durante o ensaio
+
+**Tratamento dos sinais…** (no Monitor de impactos) altera, a qualquer momento do ensaio
+ou em um ensaio salvo: filtro passa-banda (ativação e cortes), janela do martelo e sua
+duração, janela da resposta, resíduo da exponencial e meta de batidas por ponto.
+Durante a aquisição, cancele a espera do trigger antes; no modo automático o trigger é
+rearmado ao terminar.
+
+Ao aplicar, **todas as batidas salvas são reprocessadas a partir dos sinais originais**:
+espectros dos NPZ, alertas de qualidade (por exemplo, força fora da janela), médias,
+coerências e FRFs. Os estados (aceita/rejeitada/desabilitada) são mantidos. Os novos NPZ
+são gravados antes de substituir os antigos; se algo falhar, o ensaio permanece como
+estava. Cada mudança fica registrada em `session.json` (`processing_changes`, com os
+valores antes e depois). Taxa de amostragem, duração do registro e pré-trigger definem
+o tamanho dos registros e não podem mudar dentro de um ensaio. O trigger continua sendo
+ajustado em **Configurar trigger…**.
+
 ## Janelas propostas
 
 | Sinal | Janela | Comportamento |
@@ -271,6 +307,27 @@ Na aba **3. Pós-processamento modal**, após parar a aquisição ou abrir um en
 Mudar configurações ou a aceitação de uma captura invalida o resultado exibido.
 Os relatórios já exportados são snapshots das capturas listadas no próprio relatório.
 Não é necessário conectar ao ADS para pós-processar um ensaio salvo.
+
+### Análise das coerências
+
+A aba **Coerências**, ao lado do diagrama de estabilização, mostra a coerência de cada
+FRF. Após **Calcular frequências…**, usa exatamente as FRFs do ajuste (MISO ou MIMO).
+Antes do ajuste, **Atualizar coerências** recalcula das batidas aceitas atuais com a
+faixa, a exponencial e o acelerômetro escolhidos, incluindo pontos com uma única batida
+(mostrados como sem coerência).
+
+A tabela traz, para cada FRF, batidas usadas, coerência mínima e média na faixa,
+porcentagem dos bins acima da **coerência mínima** e o valor nos modos identificados
+(menor valor no bin mais próximo e nos vizinhos). A primeira linha é a média de todas
+as FRFs. Linhas em vermelho têm menos de 80% da faixa acima do limite ou um modo abaixo
+dele. Ao selecionar uma FRF, o gráfico a destaca sobre as demais (cinza), com o limite
+tracejado em laranja e as frequências dos modos em roxo, e lista as faixas abaixo do
+limite. A escala de frequência pode ser logarítmica. **Exportar coerências…** grava um CSV
+com frequência e uma coluna por FRF.
+
+Mudar a faixa ou o limite reanalisa sem recalcular. Mudar batidas, exponencial ou
+acelerômetro limpa a aba até novo cálculo. Coerência baixa em antirressonâncias é
+esperada; nas ressonâncias, costuma indicar ruído, não linearidade ou batidas inconsistentes.
 
 ### sdypy-EMA: identificação e diagrama de estabilização
 

@@ -71,6 +71,7 @@ class ChannelCanvas(QWidget):
         self.x_label = 'Tempo [s]'
         self.frequency_markers = []
         self.wrap_period = None  # e.g. 360 for principal phase in degrees
+        self.log_x = False  # logarithmic horizontal axis (positive x only)
         self.empty_message = 'Aguardando amostras...'
         self.setMouseTracking(True)
 
@@ -79,10 +80,47 @@ class ChannelCanvas(QWidget):
         return QRectF(85, 12, max(1, self.width()-105),
                       max(1, self.height()-12-(2*height+20)))
 
+    def _log_active(self):
+        return bool(self.log_x and self.x_range[0] > 0 and self.x_range[1] > self.x_range[0])
+
+    def x_to_px(self, value, rect=None):
+        rect = rect or self.plot_rect()
+        x0, x1 = self.x_range
+        if self._log_active():
+            value = max(float(value), x0*1e-6)
+            return rect.left()+(math.log10(value)-math.log10(x0))/(math.log10(x1)-math.log10(x0))*rect.width()
+        return rect.left()+(value-x0)/(x1-x0)*rect.width()
+
+    def px_to_x(self, pixel, rect=None):
+        rect = rect or self.plot_rect()
+        x0, x1 = self.x_range
+        fraction = (pixel-rect.left())/rect.width()
+        if self._log_active():
+            return 10**(math.log10(x0)+fraction*(math.log10(x1)-math.log10(x0)))
+        return x0+fraction*(x1-x0)
+
+    def x_ticks(self, rect):
+        """Tick values and labels: linear intervals, or 1-2-5 per decade on a log axis."""
+        x0, x1 = self.x_range
+        if self._log_active():
+            ticks = []
+            for exponent in range(math.floor(math.log10(x0)), math.ceil(math.log10(x1))+1):
+                for mantissa in (1, 2, 5):
+                    value = mantissa*10**exponent
+                    if x0*(1-1e-9) <= value <= x1*(1+1e-9):
+                        ticks.append(value)
+            width = max([self.fontMetrics().horizontalAdvance(f'{v:g}') for v in ticks] or [10])+12
+            if len(ticks)*width > rect.width():
+                ticks = [v for v in ticks if f'{v:g}'.lstrip('0.').startswith('1')] or ticks[:1]
+            return ticks
+        label_width = max(self.fontMetrics().horizontalAdvance(f'{v:.6g}') for v in np.linspace(x0, x1, 5))+16
+        intervals = max(1, min(4, int(rect.width()/label_width)))
+        return [x0+(x1-x0)*i/intervals for i in range(intervals+1)]
+
     def mouseMoveEvent(self, event):
         rect = self.plot_rect()
         if rect.contains(event.position()) and len(self.times):
-            x = self.x_range[0] + (event.position().x()-rect.left())/rect.width()*(self.x_range[1]-self.x_range[0])
+            x = self.px_to_x(event.position().x(), rect)
             index = int(np.argmin(abs(self.times-x)))
             unit = 'Hz' if self.x_label == 'Frequência [Hz]' else 's'
             QToolTip.showText(event.globalPosition().toPoint(),
@@ -103,7 +141,7 @@ class ChannelCanvas(QWidget):
         for frequency in sorted(self.frequency_markers):
             if not x0 <= frequency <= x1:
                 continue
-            x = rect.left()+(frequency-x0)/(x1-x0)*rect.width()
+            x = self.x_to_px(frequency, rect)
             painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
             label = f'{frequency:.3g} Hz'
             width = self.fontMetrics().horizontalAdvance(label)+8
@@ -134,18 +172,19 @@ class ChannelCanvas(QWidget):
             painter.setPen(QColor('#475569'))
             painter.drawText(QRectF(0, y - 9, left - 8, 18), Qt.AlignmentFlag.AlignRight, f'{y1 - (y1 - y0) * fraction:.4g}')
         # Reserve space from actual font metrics; endpoint labels stay inside the widget.
-        label_width = max(self.fontMetrics().horizontalAdvance(f'{v:.6g}') for v in np.linspace(x0, x1, 5))+16
-        intervals = max(1, min(4, int(rect.width()/label_width)))
-        for i in range(intervals+1):
-            x = left+rect.width()*i/intervals
+        logarithmic = self._log_active()
+        ticks = self.x_ticks(rect)
+        label_width = max(self.fontMetrics().horizontalAdvance(f'{v:.6g}') for v in ticks)+16
+        for value in ticks:
+            x = self.x_to_px(value, rect)
             painter.setPen(QColor('#e2e8f0'))
             painter.drawLine(QPointF(x, top), QPointF(x, bottom))
             painter.setPen(QColor('#334155'))
             label_left = max(0, min(x-label_width/2, self.width()-label_width))
             painter.drawText(QRectF(label_left, bottom+4, label_width, text_height),
-                             Qt.AlignmentFlag.AlignCenter, f'{x0+(x1-x0)*i/intervals:.6g}')
+                             Qt.AlignmentFlag.AlignCenter, f'{value:.6g}')
         painter.drawText(QRectF(left, bottom+text_height+5, rect.width(), text_height),
-                         Qt.AlignmentFlag.AlignCenter, self.x_label)
+                         Qt.AlignmentFlag.AlignCenter, self.x_label+(' · escala log' if logarithmic else ''))
         if not len(self.times):
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.empty_message)
             return
@@ -158,6 +197,8 @@ class ChannelCanvas(QWidget):
         points = QPolygonF()
         previous = None
         for i in envelope_indices(self.values, max(1, int(rect.width()))):
+            if logarithmic and self.times[i] <= 0:
+                continue  # zero frequency has no position on a log axis
             # A wrapped phase (±180°) splits the curve instead of a vertical segment.
             if not np.isfinite(self.values[i]) or (self.wrap_period and previous is not None
                                                    and abs(self.values[i]-previous) > self.wrap_period/2):
@@ -167,7 +208,7 @@ class ChannelCanvas(QWidget):
                 if not np.isfinite(self.values[i]):
                     continue
             previous = self.values[i]
-            points.append(QPointF(left + (self.times[i] - x0) / (x1 - x0) * rect.width(),
+            points.append(QPointF(self.x_to_px(self.times[i], rect),
                                   bottom - (self.values[i] - y0) / (y1 - y0) * rect.height()))
         painter.drawPolyline(points)
         self.paint_frequency_markers(painter)

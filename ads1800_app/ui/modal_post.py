@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLa
 from ads1800_app.modal_post import PostSettings, StabilitySettings, prepare_data, fit_modes, export_results
 from ads1800_app.modal_ema import identify_ema, reconstruct_ema
 from ads1800_app.ui.stabilization import StabilizationCanvas
+from ads1800_app.ui.modal_coherence_view import CoherencePage
 from ads1800_app.ui.plots import ChannelCanvas, envelope_indices
 from ads1800_app.ui.frf_view import FRF_VIEWS, frf_components
 from ads1800_app.frf_phase import PHASE_COHERENCE_MIN, reliable_bins
@@ -288,6 +289,8 @@ class PostPanel(QWidget):
         self.mac_label.setWordWrap(True)
         stability_box.addWidget(self.mac_label)
         self.result_tabs.addTab(stability_page, 'Diagrama de estabilização')
+        self.coherence = CoherencePage(self)
+        self.result_tabs.addTab(self.coherence, 'Coerências')
         splitter.addWidget(self.result_tabs)
         splitter.setSizes([460, 800])
         layout.addWidget(splitter, 1)
@@ -343,6 +346,8 @@ class PostPanel(QWidget):
         self.error_label.setText('Módulo da acelerância [(m/s²)/N] × frequência [Hz]')
         self.export.setEnabled(False)
         self.report_button.setEnabled(False)
+        if hasattr(self, 'coherence'):
+            self.coherence.on_invalidate()
 
     def update_markers(self, frequencies):
         for canvas in [self.comparison, self.comparison_secondary, *[self.owner.plots[key] for key in ('fft_force', 'fft_acceleration', 'frf', 'phase', 'coherence')]]:
@@ -378,6 +383,7 @@ class PostPanel(QWidget):
         self.report_button.setEnabled(allowed and self.result is not None and bool(self.result['modes']))
         self.apply_poles.setEnabled(allowed and self.result is not None and '_ema_context' in self.result)
         self.stability_canvas.setEnabled(not busy)
+        self.coherence.refresh(busy)
 
     def compute(self):
         if self.session is None or self.owner.busy or self.owner.controller and self.owner.controller.running:
@@ -435,6 +441,7 @@ class PostPanel(QWidget):
         if 'auto_mac' in result:
             matrix = np.asarray(result['auto_mac'])
             self.mac_label.setText('Auto-MAC (linhas/colunas = modos):\n'+'\n'.join('  '.join(f'{v:.3f}' for v in row) for row in matrix))
+        self.coherence.set_from_result(result)
         self.show_comparison()
 
     def select_mode(self, row, column=0):

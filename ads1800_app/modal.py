@@ -433,6 +433,12 @@ def reliable_phase_bins(c, hits, h1, coherence):
     return reliable_bins(h1, coherence, excitation=excitation_mask(force, valid=np.isfinite(h1)))
 
 
+STATUSES = ('pendente', 'aceita', 'rejeitada', 'desabilitada')
+# Signal treatment applied to saved raw records; editable during a test.
+PROCESSING_KEYS = ('bandpass_enabled', 'low_cut', 'high_cut', 'force_window', 'force_width',
+                   'response_window', 'exponential_end', 'averages')
+
+
 class ModalSession:
     """Immutable configuration per run; every capture persisted before review."""
     def __init__(self, directory, config, acquisition_metadata=None):
@@ -458,7 +464,7 @@ class ModalSession:
             path = (directory/record['file']).resolve()
             if path.parent != directory or path.suffix != '.npz':
                 raise ValueError('Caminho de captura inválido.')
-            if record['point'] not in [p[0] for p in config.points] or record['status'] not in ('pendente', 'aceita', 'rejeitada'):
+            if record['point'] not in [p[0] for p in config.points] or record['status'] not in STATUSES:
                 raise ValueError('Registro de captura inválido.')
             with np.load(path, allow_pickle=False) as data:
                 for name in ('time', 'force_N', 'acceleration_m_s2', 'F', 'A'):
@@ -485,14 +491,7 @@ class ModalSession:
     def capture(self, point, data):
         if point not in [p[0] for p in self.config.points] or data.shape != (self.config.n, 2+len(self.config.sensors)):
             raise ValueError('Ponto ou quantidade de canais da captura inválidos.')
-        analyses = [analyze_hit(self.config.for_sensor(i), data[:, [0, 1, i+2]]) for i in range(len(self.config.sensors))]
-        analysis = dict(analyses[0])
-        if len(analyses) > 1:
-            analysis['issues'] = [f"{s['name']}: {issue}" for s, a in zip(self.config.sensors, analyses) for issue in a['issues']]
-        arrays = {} if len(analyses) == 1 else dict(accelerations_m_s2=data[:, 2:], responses_A=np.asarray([a['A'] for a in analyses]))
-        filename = f'impacto_{uuid.uuid4().hex}.npz'
-        np.savez_compressed(self.directory/filename, time=data[:, 0], force_N=data[:, 1],
-                            acceleration_m_s2=data[:, 2], F=analysis['F'], A=analysis['A'], **arrays)
+        filename, analysis, analyses = self._save_capture(self.config, data)
         record = {'point': point, 'file': filename, 'status': 'pendente',
                   'trigger': {'threshold_N': self.config.threshold, 'polarity': self.config.polarity,
                               'offset_N': self.config.trigger_offset,
@@ -502,6 +501,17 @@ class ModalSession:
         self.records.append(record)
         self.save_manifest()
         return record, analysis
+
+    def _save_capture(self, config, data):
+        analyses = [analyze_hit(config.for_sensor(i), data[:, [0, 1, i+2]]) for i in range(len(config.sensors))]
+        analysis = dict(analyses[0])
+        if len(analyses) > 1:
+            analysis['issues'] = [f"{s['name']}: {issue}" for s, a in zip(config.sensors, analyses) for issue in a['issues']]
+        arrays = {} if len(analyses) == 1 else dict(accelerations_m_s2=data[:, 2:], responses_A=np.asarray([a['A'] for a in analyses]))
+        filename = f'impacto_{uuid.uuid4().hex}.npz'
+        np.savez_compressed(self.directory/filename, time=data[:, 0], force_N=data[:, 1],
+                            acceleration_m_s2=data[:, 2], F=analysis['F'], A=analysis['A'], **arrays)
+        return filename, analysis, analyses
 
     def hits(self, point, sensor=0):
         if not 0 <= sensor < len(self.config.sensors):
@@ -514,22 +524,120 @@ class ModalSession:
         return hits
 
     def review(self, record, accept):
-        previous = record['status']
-        record['status'] = 'aceita' if accept else 'rejeitada'
+        self.set_status([record], 'aceita' if accept else 'rejeitada')
+
+    def set_status(self, records, status):
+        """One decision for several captures; averages and FRF files follow."""
+        if status not in STATUSES[1:]:
+            raise ValueError('Estado de captura desconhecido.')
+        records = list(records)
+        if any(not any(r is record for r in self.records) for record in records):
+            raise ValueError('Captura não pertence ao ensaio.')
+        previous = [r['status'] for r in records]
+        for record in records:
+            record['status'] = status
         try:
-            hits = [self.hits(record['point'], i) for i in range(len(self.config.sensors))]
-            spectra = [ensemble(self.config, h) for h in hits]
+            spectra = self._spectra({r['point'] for r in records})
             self.save_manifest()
         except Exception:
-            record['status'] = previous
+            for record, state in zip(records, previous):
+                record['status'] = state
             raise
-        # Filenames use numeric indices, never user-supplied point names.
-        index = [p[0] for p in self.config.points].index(record['point']) + 1
-        for i, (freq, h1, coherence) in enumerate(spectra):
-            suffix = '' if i == 0 else f'_acelerometro_{i+1}'
-            # Appended column: unwrapped only where excited and coherent (NaN elsewhere).
-            unwrapped = unwrap_deg(h1, reliable_phase_bins(self.config, hits[i], h1, coherence))
-            np.savetxt(self.directory/f'frf_ponto_{index}{suffix}.csv',
-                       np.column_stack([freq, h1.real, h1.imag, abs(h1), np.angle(h1, deg=True), coherence, unwrapped]),
-                       delimiter=';', header='Hz;H1_real_m_s2_N;H1_imag_m_s2_N;H1_modulo_m_s2_N;fase_graus;coerencia;'
-                       'fase_desdobrada_graus', comments='')
+        self._write_frfs(spectra)
+
+    def delete(self, records):
+        """Remove captures from the test; files move to ``excluidas/``, not erased."""
+        records = list(records)
+        if any(not any(r is record for r in self.records) for record in records):
+            raise ValueError('Captura não pertence ao ensaio.')
+        removed = {id(r) for r in records}
+        kept = [r for r in self.records if id(r) not in removed]
+        previous, self.records = self.records, kept
+        try:
+            spectra = self._spectra({r['point'] for r in records})
+            self.metadata.setdefault('deleted_captures', []).extend(
+                {'point': r['point'], 'file': r['file'], 'status': r['status'],
+                 'deleted_at': datetime.now().astimezone().isoformat(timespec='seconds')} for r in records)
+            self.save_manifest()
+        except Exception:
+            self.records = previous
+            raise
+        trash = self.directory/'excluidas'
+        trash.mkdir(exist_ok=True)
+        for record in records:
+            source = self.directory/record['file']
+            if source.exists():
+                source.replace(trash/record['file'])
+        self._write_frfs(spectra)
+
+    def update_processing(self, **changes):
+        """Apply new treatment parameters and reprocess every saved capture.
+
+        Raw signals are untouched; spectra and alerts are recomputed. Files are
+        written under new names first, so a failure leaves the test unchanged.
+        """
+        if set(changes)-set(PROCESSING_KEYS):
+            raise ValueError('Somente parâmetros de tratamento podem mudar durante o ensaio.')
+        previous = self.config
+        updated = replace(previous, **changes)
+        updated.validate()
+        written, files = [], []
+        try:
+            for record in self.records:
+                with np.load(self.directory/record['file'], allow_pickle=False) as saved:
+                    data = np.column_stack([saved['time'], saved['force_N'],
+                                            saved['accelerations_m_s2'] if 'accelerations_m_s2' in saved else saved['acceleration_m_s2']])
+                gap = record.get('trigger', {}).get('double_hit_gap_s', updated.double_hit_gap)
+                c = replace(updated, double_hit_gap=gap)
+                filename, analysis, analyses = self._save_capture(c, data)
+                written.append(filename)
+                files.append((filename, analysis, analyses))
+        except Exception:
+            for filename in written:
+                (self.directory/filename).unlink(missing_ok=True)
+            raise
+        old = [dict(r) for r in self.records]
+        for record, (filename, analysis, analyses) in zip(self.records, files):
+            record['file'] = filename
+            record.update({key: analysis[key] for key in ('peak_N', 'snr_dB', 'tail_ratio', 'issues')})
+            record['sensors'] = {s['name']: {k: a[k] for k in ('tail_ratio', 'issues')} for s, a in zip(updated.sensors, analyses)}
+        self.config = updated
+        self.metadata.setdefault('processing_changes', []).append({
+            'changed_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+            'before': {k: getattr(previous, k) for k in PROCESSING_KEYS},
+            'after': {k: getattr(updated, k) for k in PROCESSING_KEYS}})
+        try:
+            spectra = self._spectra({p[0] for p in updated.points})
+            self.save_manifest()
+        except Exception:
+            self.config = previous
+            for record, saved in zip(self.records, old):
+                record.clear()
+                record.update(saved)
+            self.metadata['processing_changes'].pop()
+            for filename in written:
+                (self.directory/filename).unlink(missing_ok=True)
+            raise
+        for saved in old:
+            (self.directory/saved['file']).unlink(missing_ok=True)
+        self._write_frfs(spectra)
+
+    def _spectra(self, points):
+        result = {}
+        for point in points:
+            hits = [self.hits(point, i) for i in range(len(self.config.sensors))]
+            result[point] = [(hits[i], *ensemble(self.config, h)) for i, h in enumerate(hits)]
+        return result
+
+    def _write_frfs(self, spectra):
+        for point, sensors in spectra.items():
+            # Filenames use numeric indices, never user-supplied point names.
+            index = [p[0] for p in self.config.points].index(point) + 1
+            for i, (hits, freq, h1, coherence) in enumerate(sensors):
+                suffix = '' if i == 0 else f'_acelerometro_{i+1}'
+                # Appended column: unwrapped only where excited and coherent (NaN elsewhere).
+                unwrapped = unwrap_deg(h1, reliable_phase_bins(self.config, hits, h1, coherence))
+                np.savetxt(self.directory/f'frf_ponto_{index}{suffix}.csv',
+                           np.column_stack([freq, h1.real, h1.imag, abs(h1), np.angle(h1, deg=True), coherence, unwrapped]),
+                           delimiter=';', header='Hz;H1_real_m_s2_N;H1_imag_m_s2_N;H1_modulo_m_s2_N;fase_graus;coerencia;'
+                           'fase_desdobrada_graus', comments='')

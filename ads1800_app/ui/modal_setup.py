@@ -51,6 +51,7 @@ class ModalSetupDialog(QDialog):
         self.psd_mode.currentIndexChanged.connect(self.redraw)
         self.response_function.currentIndexChanged.connect(self.redraw)
         self.force_zoom.toggled.connect(self.redraw)
+        self.log_frequency.toggled.connect(self.redraw)
         self.coherence_threshold.valueChanged.connect(self.quality_requirements_changed)
         self.coherence_fraction.valueChanged.connect(self.quality_requirements_changed)
         self.force_window.currentIndexChanged.connect(self.window_controls_changed)
@@ -454,7 +455,11 @@ class ModalSetupDialog(QDialog):
             density = 10*np.log10(np.maximum(density, 1e-30))
             unit = f'dB ref. 1 {unit}'
         self.plot_labels[key].setText(f'{title} [{unit}]')
-        self._plot(self.plots[key], freq, density, x_range=(0, min(self.fmax.value(), fs/2)))
+        logarithmic = self.log_frequency.isChecked()
+        self.plots[key].log_x = logarithmic
+        # A log axis starts at the first nonzero bin (DC has no position on it).
+        low = float(freq[1]) if logarithmic and len(freq) > 1 else 0
+        self._plot(self.plots[key], freq, density, x_range=(low, min(self.fmax.value(), fs/2)))
         if self.psd_mode.currentIndex() == 0 and len(density):
             self.plots[key].y_range = (0, max(float(np.max(density))*1.1, 1e-24))
         if hasattr(self.plots[key], 'thresholds'):
@@ -479,7 +484,7 @@ class ModalSetupDialog(QDialog):
         plan = self.study.recommendation.config if self.study.recommendation else None
         lower_key = (id(self.study), id(record), id(plan), id(self.study.coherence_result),
                      self.view.currentIndex(), self.sensor.currentIndex(), self.psd_mode.currentIndex(),
-                     self.response_function.currentIndex(), self.force_zoom.isChecked(),
+                     self.response_function.currentIndex(), self.force_zoom.isChecked(), self.log_frequency.isChecked(),
                      self.fmin.value(), self.fmax.value(), self.coherence_threshold.value())
         if getattr(self, '_lower_plot_key', None) == lower_key:
             return
@@ -534,6 +539,7 @@ class ModalSetupDialog(QDialog):
         else:
             result = self.study.coherence_result
             canvas = self.plots['acceleration_psd']
+            canvas.log_x = self.log_frequency.isChecked()
             canvas.thresholds = [self.coherence_threshold.value()]
             self.plot_labels['acceleration_psd'].setText('Coerência força × aceleração · batidas da série, mesmo ponto')
             if result and np.isfinite(result['coherence']).any():

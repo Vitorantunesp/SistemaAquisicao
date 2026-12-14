@@ -132,6 +132,12 @@ ou dB:
 | Força | N²/Hz | 10 log10(PSD / 1 N²/Hz) |
 | Aceleração | (m/s²)²/Hz | 10 log10(PSD / 1 (m/s²)²/Hz) |
 
+O eixo de frequência das PSDs e da coerência usa **escala logarítmica** por padrão
+(marcas 1-2-5 por década), que mostra melhor as baixas frequências e a queda do
+espectro do martelo. O gráfico começa no primeiro bin acima de 0 Hz, que não tem
+posição em escala log. Desmarque **Frequência em escala logarítmica** em **Exibição**
+para voltar à escala linear.
+
 O martelo bruto do topo mostra os últimos 5 s sem filtros ou janelas. Os gráficos
 inferiores ficam estáveis até completar outra batida. A amplitude da PSD depende
 do bloco e da janela selecionada; não substitui FRFs e médias do ensaio.

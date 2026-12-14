@@ -27,7 +27,8 @@ Use a navegação lateral **Configuração do ensaio**, **Monitor de impactos** 
 O **Assistente por batidas…** mostra o martelo bruto ao vivo no topo, ajustes à
 esquerda e sinais e espectros da última batida abaixo. Regiões verdes mostram
 as janelas. A PSD da aceleração pode ser alternada com a coerência entre as
-batidas da série, que também participa da avaliação da qualidade.
+batidas da série, que também participa da avaliação da qualidade. As frequências
+são exibidas em escala logarítmica (pode ser desligada em **Exibição**).
 A primeira batida (detectada em 10% da faixa do martelo, ou no valor informado)
 define taxa e bloco; as seguintes, no mesmo ponto, verificam se pico e decaimento
 variam pouco. Com a série completa e coerente, o assistente dá OK e o botão
@@ -38,6 +39,12 @@ próximo ponto sem que o operador precise ir ao computador. A taxa é a menor op
 padrão adequada à banda e o bloco é calculado por `taxa × duração`.
 Os ranges são recomendações para ajuste físico no equipamento. Consulte o
 [guia do assistente](docs/CONFIGURACAO_MODAL_ASSISTIDA.md).
+
+Na lista de capturas é possível selecionar várias batidas (Ctrl/Shift) e aceitar,
+rejeitar, **desabilitar** ou **excluir** todas de uma vez. **Tratamento dos sinais…**
+altera filtro, janelas e meta de médias durante o ensaio, reprocessando as batidas
+salvas. No pós-processamento, a aba **Coerências** mostra e analisa a coerência de
+cada FRF. Detalhes em [ANALISE_MODAL.md](ANALISE_MODAL.md).
 
 A interface de monitoramento da ponte foi incorporada de `MonitorPonte.zip`.
 Abra **iniciar_ponte.bat** (ou execute `monitorar_ponte.py` no PyCharm) para

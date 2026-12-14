@@ -389,3 +389,52 @@ def stabilization_diagram(data, settings, stability, seeds=None):
             'settings': asdict(stability), 'orders': orders,
             'interpretation': 'Estabilidade numérica entre ordens adjacentes não certifica um modo físico. '
                               'Avalie erro da FRF, resolução e observabilidade na referência.'}
+
+
+def coherence_summary(frequency, coherence, names, counts, fmin, fmax, threshold, mode_frequencies=()):
+    """Per-FRF coherence statistics in the analysis band, plus a mean curve.
+
+    Bins without coherence (fewer than two hits, masked by the filter or by
+    missing excitation) are reported as unavailable, never as zero.
+    """
+    frequency = np.asarray(frequency, float)
+    coherence = np.atleast_2d(np.asarray(coherence, float))
+    band = (frequency >= fmin) & (frequency <= fmax)
+    df = float(np.median(np.diff(frequency))) if len(frequency) > 1 else 0.
+    rows = []
+    for name, count, curve in zip(names, counts, coherence):
+        values = curve[band]
+        finite = values[np.isfinite(values)]
+        low_bands, start = [], None
+        for f, value in zip(frequency[band], values):
+            weak = np.isfinite(value) and value < threshold
+            if weak and start is None:
+                start = f
+            if not weak and start is not None:
+                low_bands.append((float(start), float(previous)))
+                start = None
+            previous = f
+        if start is not None:
+            low_bands.append((float(start), float(previous)))
+        at_modes = []
+        for f in mode_frequencies:
+            index = int(np.argmin(abs(frequency-f))) if len(frequency) else 0
+            near = curve[max(0, index-1):index+2]
+            near = near[np.isfinite(near)]
+            at_modes.append(float(near.min()) if len(near) and abs(frequency[index]-f) <= max(df, 1e-12) else None)
+        rows.append({'name': name, 'hits': int(count),
+                     'min': float(finite.min()) if len(finite) else None,
+                     'mean': float(finite.mean()) if len(finite) else None,
+                     'fraction_ok': float(np.mean(finite >= threshold)) if len(finite) else None,
+                     'available_bins': int(len(finite)), 'band_bins': int(band.sum()),
+                     'low_bands': low_bands, 'at_modes': at_modes})
+    with np.errstate(all='ignore'):
+        finite_count = np.isfinite(coherence).sum(axis=0)
+        mean = np.where(finite_count > 0, np.nansum(coherence, axis=0)/np.maximum(finite_count, 1), np.nan)
+    return rows, mean
+
+
+def export_coherence(path, frequency, coherence, names):
+    header = 'Hz;'+';'.join(f'coerencia_{name}' for name in names)
+    np.savetxt(path, np.column_stack([frequency, *np.atleast_2d(coherence)]), delimiter=';',
+               header=header, comments='', encoding='utf-8')

@@ -151,6 +151,14 @@ class SetupUiTests(unittest.TestCase):
                 self.assertEqual(dialog.results.rowCount(), len(dialog.study.confirmations)+3)
                 self.assertTrue(dialog.apply_button.isEnabled(), dialog.status.text())
                 self.assertTrue(dialog.study.coherence_result['summary']['passed'])
+                # Spectra use a logarithmic frequency axis by default, starting above DC.
+                dialog.redraw()
+                self.assertTrue(dialog.plots['force_psd'].log_x)
+                self.assertGreater(dialog.plots['force_psd'].x_range[0], 0)
+                dialog.log_frequency.setChecked(False)
+                self.assertFalse(dialog.plots['force_psd'].log_x)
+                self.assertEqual(dialog.plots['force_psd'].x_range[0], 0)
+                dialog.log_frequency.setChecked(True)
                 rec = dialog.study.recommendation
                 self.assertAlmostEqual(rec.config.threshold, .5*min(h['metrics']['peak_N'] for h in dialog.study.series))
                 self.assertEqual(rec.config.sample_rate, 2000)
