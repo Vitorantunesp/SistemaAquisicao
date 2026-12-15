@@ -13,7 +13,7 @@ import numpy as np
 from scipy.optimize import least_squares, linear_sum_assignment
 from scipy.signal import find_peaks
 
-from ads1800_app.modal import ensemble, hit_spectra, exponential_alpha
+from ads1800_app.modal import ensemble, hit_spectra, exponential_alpha, FORCE_WINDOWS, RESPONSE_WINDOWS, ESTIMATORS
 
 
 @dataclass
@@ -25,6 +25,16 @@ class PostSettings:
     min_coherence: float = .8
     min_hits: int = 2
     exponential_end: float = .01
+    # Signal treatment for post-processing only (None = as in the test).
+    # It is applied to the raw saved signals and never changes the test.
+    response_window: str | None = None
+    bandpass_enabled: bool | None = None
+    low_cut: float | None = None
+    high_cut: float | None = None
+    force_window: str | None = None
+    force_width: float | None = None
+    force_taper: float | None = None
+    estimator: str = 'H1'  # FRF estimator used for the fit and comparison
 
     def validate(self, nyquist):
         if not np.isfinite([self.fmin, self.fmax, self.prominence_db, self.min_coherence, self.exponential_end]).all():
@@ -35,6 +45,33 @@ class PostSettings:
             raise ValueError('Use 1 a 12 modos e pelo menos uma batida aceita.')
         if not 0 <= self.min_coherence <= 1 or not 0 < self.exponential_end <= 1 or self.prominence_db <= 0:
             raise ValueError('Coerência, resíduo exponencial ou proeminência inválidos.')
+        if self.response_window is not None and self.response_window not in RESPONSE_WINDOWS:
+            raise ValueError('Janela da resposta desconhecida.')
+        if self.force_window is not None and self.force_window not in FORCE_WINDOWS:
+            raise ValueError('Janela de força desconhecida.')
+        if self.estimator not in ESTIMATORS:
+            raise ValueError('Estimador da FRF deve ser H1, H2 ou Hv.')
+
+
+def treatment_config(config, settings):
+    """Test configuration with the post-processing treatment applied."""
+    overrides = {k: getattr(settings, k) for k in ('bandpass_enabled', 'low_cut', 'high_cut', 'force_window',
+                                                    'force_width', 'force_taper') if getattr(settings, k) is not None}
+    response = settings.response_window or ('Retangular' if settings.exponential_end == 1 else 'Exponencial')
+    if response == 'Exponencial' and settings.exponential_end == 1:
+        response = 'Retangular'
+    c = replace(config, **overrides, response_window=response, exponential_end=settings.exponential_end)
+    c.validate()
+    return c
+
+
+def treatment_summary(c):
+    return {'bandpass_enabled': c.bandpass_enabled, 'low_cut_hz': c.low_cut, 'high_cut_hz': c.high_cut,
+            'force_window': c.force_window, 'force_width_s': c.force_width, 'force_taper_alpha': c.force_taper,
+            'response_window': c.response_window,
+            'exponential_end': c.exponential_end if c.response_window == 'Exponencial' else None,
+            'applied_to': 'sinais brutos salvos, recalculados no pós-processamento',
+            'bandpass_method': 'Butterworth SOS causal; protótipo ordem 4; antes do janelamento'}
 
 
 @dataclass
@@ -48,6 +85,7 @@ class ModalData:
     warnings: list
     source_records: list
     frf_pairs: list = field(default_factory=list)  # (output sensor, input impact point), row order
+    treatment: dict = field(default_factory=dict)
 
 
 def prepare_data(session, settings, sensor=0):
@@ -63,16 +101,14 @@ def prepare_data(session, settings, sensor=0):
                          np.concatenate([d.coherence for d in datasets]),
                          [f'{a} ← {p}' for a, p in pairs], sum([d.counts for d in datasets], []),
                          datasets[0].alpha, list(dict.fromkeys(w for d in datasets for w in d.warnings)),
-                         sum([d.source_records for d in datasets], []), pairs)
-    c = session.config.for_sensor(sensor)
+                         sum([d.source_records for d in datasets], []), pairs, datasets[0].treatment)
     sensor_name = session.config.sensors[sensor]['name']
-    settings.validate(c.sample_rate/2)
+    settings.validate(session.config.sample_rate/2)
+    c = treatment_config(session.config, settings).for_sensor(sensor)
     if c.bandpass_enabled and not c.low_cut <= settings.fmin < settings.fmax <= c.high_cut:
         raise ValueError(f'A faixa do ajuste deve ficar dentro do passa-banda do ensaio ({c.low_cut:g} a {c.high_cut:g} Hz).')
     if c.analysis_band and not c.analysis_band[0] <= settings.fmin < settings.fmax <= c.analysis_band[1]:
         raise ValueError('A faixa do ajuste deve ficar dentro da banda confirmada no assistente.')
-    c = replace(c, response_window='Retangular' if settings.exponential_end == 1 else 'Exponencial',
-                exponential_end=settings.exponential_end)
     alpha = exponential_alpha(c)
     ids, counts, frfs, coherences, sources, warnings = [], [], [], [], [], []
     for name, *_ in c.points:
@@ -93,7 +129,7 @@ def prepare_data(session, settings, sensor=0):
             issues = record.get('sensors', {}).get(sensor_name, record).get('issues', [])
             if issues:
                 warnings.append(f"{name} / {sensor_name}: batida aceita com alertas: {', '.join(issues)}.")
-        freq, h, coherence = ensemble(c, hits)
+        freq, h, coherence = ensemble(c, hits, settings.estimator)
         ids.append(name)
         counts.append(len(hits))
         frfs.append(h)
@@ -104,12 +140,21 @@ def prepare_data(session, settings, sensor=0):
         raise ValueError('Nenhum ponto atende ao mínimo de batidas aceitas.')
     if len(ids) < 3:
         warnings.append('Menos de três pontos: visualização espacial limitada aos pontos medidos.')
-    if settings.exponential_end == 1:
+    if c.response_window == 'Retangular':
         warnings.append('Sem exponencial: confira se os sinais decaem completamente no registro.')
+    if c.response_window == 'Hann':
+        warnings.append('Janela Hann na resposta: atenua o início do decaimento e enviesa amortecimentos; use para inspeção.')
+    if settings.estimator == 'H2':
+        warnings.append('FRF estimada por H2 (Saa/Saf): ruído na resposta a enviesa para cima; compare com H1.')
+    if settings.estimator == 'Hv':
+        warnings.append('FRF estimada por Hv (média geométrica de H1 e H2, ruído nos dois canais); compare com H1.')
+    if c.force_window == 'Tukey adaptativa':
+        warnings.append(f'Força com janela Tukey adaptativa (alfa {c.force_taper:g}) entre os cruzamentos por zero de cada batida.')
     if c.bandpass_enabled:
         warnings.append(f'Passa-banda comum de {c.low_cut:g} a {c.high_cut:g} Hz aplicado antes da exponencial. Confira transientes e decaimento.')
     return ModalData(freq, np.asarray(frfs), np.asarray(coherences), ids, counts,
-                     float(alpha), list(dict.fromkeys(warnings)), sources)
+                     float(alpha), list(dict.fromkeys(warnings)), sources,
+                     treatment=dict(treatment_summary(c), estimator=settings.estimator))
 
 
 def usable(data, settings):
@@ -247,7 +292,7 @@ def fit_modes(data, settings, seeds=None):
             'relative_fit_error': dict(zip([data.point_ids[i] for i in active], errors)),
             'warnings': warnings, 'source_records': data.source_records,
             'frequency': data.frequency, 'measured': data.frfs[active],
-            'fitted': fitted.T, 'coherence': data.coherence[active]}
+            'fitted': fitted.T, 'coherence': data.coherence[active], 'treatment': data.treatment}
 
 
 def export_results(result, directory):

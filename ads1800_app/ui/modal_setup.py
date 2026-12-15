@@ -515,14 +515,18 @@ class ModalSetupDialog(QDialog):
         x = (np.arange(c.n)-c.pre)/c.sample_rate
         force, acceleration = data[:, 1], data[:, index+2]
         title = self.view.currentText()
-        self.last_hit_label.setText(f'{title} · {record["point"]} · {c.sample_rate:g} Hz · {c.n} amostras')
+        contact = ''
+        if c.force_window == 'Tukey adaptativa':
+            from ads1800_app.modal import contact_window
+            contact = f" · contato {contact_window(c, force)[1]['contact_ms']:.3g} ms"
+        self.last_hit_label.setText(f'{title} · {record["point"]} · {c.sample_rate:g} Hz · {c.n} amostras{contact}')
         force_range = (-c.pretrigger, max(.04, 2*c.force_width)) if self.force_zoom.isChecked() else None
         self.plots['force'].thresholds = [c.trigger_offset+c.threshold, c.trigger_offset-c.threshold] if c.polarity == 'Absoluto' else [c.trigger_offset+(c.threshold if c.polarity == 'Positivo' else -c.threshold)]
         self._plot(self.plots['force'], x, force, x_range=force_range)
         self._plot(self.plots['acceleration'], x, acceleration)
         self.plot_labels['force'].setText('Força da batida [N] · verde = janela')
         self.plot_labels['acceleration'].setText(self.sensor.currentText()+' · aceleração [m/s²] · verde = janela')
-        wf, wa = windows(c)
+        wf, wa = windows(c, force)  # the adaptive Tukey follows this hit's contact
         for key, window, name in [('force', wf, c.force_window), ('acceleration', wa, c.response_window)]:
             canvas = self.plots[key]
             active = not np.allclose(window, 1)
@@ -583,7 +587,7 @@ class ModalSetupDialog(QDialog):
             control.setEnabled(editable)
         for control in (self.force_window, self.response_window):
             control.setEnabled(editable and has_rec)
-        self.force_width.setEnabled(editable and has_rec and self.force_window.currentText() == 'Força')
+        self.force_width.setEnabled(editable and has_rec and self.force_window.currentText() in ('Força', 'Tukey adaptativa'))
         self.exponential_end.setEnabled(editable and has_rec and self.response_window.currentText() == 'Exponencial')
         self.retry_button.setEnabled(available and has_rec and not self.study.recommendation.blockers and
                                      self.phase in ('monitor', 'finished', 'error', 'second'))

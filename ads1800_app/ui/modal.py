@@ -35,6 +35,8 @@ from ads1800_app.ui import sounds
 from ads1800_app.ui.modal_review import (build_history_actions, configure_processing, fill_history,
                                          refresh_actions)
 
+OVERLAY_COLORS = {'H2': '#ea580c', 'Hv': '#0891b2'}  # H1 is the canvas green
+
 
 # Acquisition values edited in the form and determined by the assistant.
 SETUP_FORM_KEYS = ('sample_rate', 'duration', 'pretrigger', 'threshold', 'polarity', 'force_window',
@@ -203,6 +205,14 @@ class ModalApp(QMainWindow):
         self.frf_view = QComboBox()
         self.frf_view.addItems(FRF_VIEWS)
         frf_row.addWidget(self.frf_view)
+        frf_row.addWidget(QLabel('Estimador:'))
+        self.estimator = QComboBox()
+        self.estimator.addItems(['H1', 'H2', 'Hv', 'H1 e H2', 'H1, H2 e Hv'])
+        self.estimator.setToolTip('H1 = Sfa/Sff (padrão em impacto; menos sensível a ruído na resposta). '
+                                  'H2 = Saa/Saf (menos sensível a ruído na força). Hv = √(H1·H2) (ruído nos dois canais). '
+                                  'H1/H2 = coerência: onde as curvas se afastam, a coerência é baixa.')
+        self.estimator.currentIndexChanged.connect(self.change_frf_view)
+        frf_row.addWidget(self.estimator)
         frf_row.addWidget(QLabel('Acelerômetro:'))
         self.sensor = QComboBox()
         self.sensor.addItem('A1')
@@ -268,9 +278,17 @@ class ModalApp(QMainWindow):
         layout.addWidget(splitter)
         self.frf_view.currentIndexChanged.connect(self.change_frf_view)
 
+    def frf_title(self, label):
+        name = self.estimator.currentText()
+        if name == 'H1 e H2':
+            return f'FRF H1 (verde) e H2 (laranja) — {label} × Hz'
+        if name == 'H1, H2 e Hv':
+            return f'FRF H1 (verde), H2 (laranja) e Hv (azul-claro) — {label} × Hz'
+        return f'FRF {name} — {label} × Hz'
+
     def change_frf_view(self, *_):
         for key, (_, label, _) in zip(('frf', 'phase'), frf_components(np.array([], complex), self.frf_view.currentIndex())):
-            self.plot_labels[key].setText(f'FRF H1 — {label} × Hz')
+            self.plot_labels[key].setText(self.frf_title(label))
         self.results()
 
     def error(self, exc):
@@ -670,19 +688,29 @@ class ModalApp(QMainWindow):
         self.capture.cancel()
         self.work(self.controller.stop, lambda _: self.status.setText('Aquisição encerrada. Resultados salvos; capturas pendentes ainda podem ser revisadas.'))
 
-    def plot(self, key, x, y, fixed=None):
+    def plot(self, key, x, y, fixed=None, overlay=None):
+        """``overlay``: extra curves on the same x, as [(values, color)]."""
         canvas = self.plots[key]
         x, y = np.asarray(x), np.asarray(y)
+        overlay = [(np.asarray(v, float), color) for v, color in (overlay or [])]
         spectral = key in ('fft_force', 'fft_acceleration', 'frf', 'phase', 'coherence')
         if spectral and self.session and self.session.config.bandpass_enabled:
             maximum = self.session.config.high_cut
             visible = (x >= 0) & (x <= maximum)
             x, y = x[visible], y[visible]
+            overlay = [(v[visible], color) for v, color in overlay]
             canvas.x_range = (0, maximum)
         elif len(x) > 1:
             canvas.x_range = (float(x[0]), float(x[-1]))
         canvas.times, canvas.values = x, y
+        canvas.overlays = overlay
         valid = np.asarray(y)[np.isfinite(y)]
+        if overlay and len(valid):
+            # The scale follows the main curve; overlays may widen it by at
+            # most half its span (H2 blows up where the response is only noise).
+            extra = np.concatenate([v[np.isfinite(v)] for v, _ in overlay])
+            span = max(float(valid.max()-valid.min()), 1e-12)
+            valid = np.concatenate([valid, np.clip(extra, valid.min()-span/2, valid.max()+span/2)])
         if fixed:
             canvas.y_range = fixed
         elif len(valid):
@@ -707,7 +735,10 @@ class ModalApp(QMainWindow):
                 if key == 'fft_acceleration':
                     amplitude = acceleration_psd(c, spectrum)
                 self.plot(key, freq, amplitude)
-        self.quality.setText(f"{record['point']} · {record['status']}\nPico: {record['peak_N']:.3g} N | S/R: {record['snr_dB']:.1f} dB\n"
+        contact = record.get('contact')
+        contact_text = (f" | contato {contact['contact_ms']:.3g} ms ({contact['start_s']*1000:+.2f} a {contact['end_s']*1000:+.2f} ms)"
+                        if contact else '')
+        self.quality.setText(f"{record['point']} · {record['status']}\nPico: {record['peak_N']:.3g} N | S/R: {record['snr_dB']:.1f} dB{contact_text}\n"
                             f"{c.sensors[sensor]['name']} · RMS final / pós-trigger: {record.get('sensors', {}).get(c.sensors[sensor]['name'], record)['tail_ratio']:.1%}\n"+
                             ('\n'.join(record['issues']) or 'Sem alertas nos critérios automáticos.')+
                             '\nCritérios são indicativos; a aceitação é manual.')
@@ -721,12 +752,23 @@ class ModalApp(QMainWindow):
         except OSError:
             self.status.setText('Arquivos do ensaio indisponíveis. Use Sair do ensaio para continuar.')
             return
-        f, h1, coh = ensemble(self.session.config, hits)
-        keep = reliable_phase_bins(self.session.config, hits, h1, coh)
-        for key, (values, label, fixed) in zip(('frf', 'phase'), frf_components(h1, self.frf_view.currentIndex(), keep)):
-            self.plot_labels[key].setText(f'FRF H1 — {label} × Hz')
+        choice = self.estimator.currentText()
+        main = choice if choice in ('H2', 'Hv') else 'H1'
+        f, h, coh = ensemble(self.session.config, hits, main)
+        view = self.frf_view.currentIndex()
+        keep = reliable_phase_bins(self.session.config, hits, h, coh)
+        components = frf_components(h, view, keep)
+        extra = [[], []]
+        names = {'H1 e H2': ['H2'], 'H1, H2 e Hv': ['H2', 'Hv']}.get(choice, [])
+        for name in names:
+            other = ensemble(self.session.config, hits, name)[1]
+            reference = components[1][0] if view == 3 else None
+            for slot, (values, _, _) in zip(extra, frf_components(other, view, keep, reference)):
+                slot.append((values, OVERLAY_COLORS[name]))
+        for key, (values, label, fixed), overlay in zip(('frf', 'phase'), components, extra):
+            self.plot_labels[key].setText(self.frf_title(label))
             self.plots[key].wrap_period = 360 if fixed == (-180, 180) else None
-            self.plot(key, f, values, fixed)
+            self.plot(key, f, values, fixed, overlay)
         self.plot('coherence', f, coh, (0, 1))
         self.progress.setText(f'{point}: {len(hits)} / {self.session.config.averages} batidas aceitas\n'
                               + ('Coerência: precisa de ≥2 batidas.' if len(hits) < 2 else 'Médias espectrais das batidas aceitas.')

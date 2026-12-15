@@ -107,6 +107,12 @@ decrescente. Resposta retangular não recebe sombreamento de atenuação. Os aju
 de janela à esquerda recalculam os espectros e a qualidade sobre os dados
 preservados. Uma janela de força que atenua o contato impede a aprovação.
 
+Em **Janela de força** também há a **Tukey adaptativa**. Ela é recalculada a cada batida
+entre os cruzamentos por zero em torno do pico, e a região verde acompanha o contato
+daquela batida. O título da última batida mostra a duração do contato detectado. Nesse
+modo, a duração após o trigger é o limite de busca do contato. Detalhes em
+[ANALISE_MODAL.md](../ANALISE_MODAL.md).
+
 A taxa final é a menor opção anunciada pelo equipamento com
 `fs >= 2,56 × frequência máxima desejada`. Por exemplo, uma banda até 500 Hz usa
 2000 Hz quando essa opção está disponível. A margem pressupõe filtros internos

@@ -215,7 +215,7 @@ def _base_result(context, modes, fitted, selection):
             'warnings': notes, 'source_records': data.source_records, 'frequency': model.freq,
             'measured': data.frfs[active, :size], 'coherence': data.coherence[active, :size],
             'fitted': fitted, 'stabilization': context['diagram'], 'selected_poles': selection,
-            'identification': 'MIMO' if data.frf_pairs else 'MISO',
+            'identification': 'MIMO' if data.frf_pairs else 'MISO', 'treatment': data.treatment,
             'frf_pairs': [dict(output=a, input=p) for a, p in data.frf_pairs],
             'shape_point_ids': list(dict.fromkeys(p for _, p in data.frf_pairs)) if data.frf_pairs else [data.point_ids[i] for i in active],
             '_ema_context': context}

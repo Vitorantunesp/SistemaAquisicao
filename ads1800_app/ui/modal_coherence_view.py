@@ -105,7 +105,8 @@ class CoherencePage(QWidget):
         if panel.session is None:
             return None
         return (id(panel.session), tuple((r['file'], r['status']) for r in panel.session.records),
-                panel.fields['exponential_end'].value(), panel.identification.currentIndex(), panel.reference.currentIndex())
+                panel.fields['exponential_end'].value(), tuple(sorted(panel.treatment_values().items())),
+                panel.identification.currentIndex(), panel.reference.currentIndex())
 
     def on_invalidate(self):
         """Band or limit changes re-analyse; different hits, window or sensors clear."""
@@ -147,7 +148,7 @@ class CoherencePage(QWidget):
         if panel.session is None or panel.owner.busy:
             return
         try:
-            settings = PostSettings(**{k: w.value() for k, w in panel.fields.items()})
+            settings = panel.settings()
             settings.validate(panel.session.config.sample_rate/2)
         except Exception as exc:
             panel.owner.error(exc)

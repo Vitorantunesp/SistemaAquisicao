@@ -1,4 +1,4 @@
-"""Roving-hammer acquisition and ensemble H1 accelerance (SI units)."""
+"""Roving-hammer acquisition and ensemble H1/H2/Hv accelerance (SI units)."""
 from dataclasses import asdict, dataclass, field, replace
 from collections import deque
 from pathlib import Path
@@ -9,8 +9,13 @@ import uuid
 
 import numpy as np
 from scipy.signal import butter, sosfilt
+from scipy.signal.windows import tukey
 from ads1800_app.monitor_signal import validate_bandpass
 from ads1800_app.frf_phase import excitation_mask, reliable_bins, unwrap_deg
+
+
+FORCE_WINDOWS = ('Força', 'Tukey adaptativa', 'Retangular', 'Hann')
+RESPONSE_WINDOWS = ('Exponencial', 'Retangular', 'Hann')
 
 
 @dataclass
@@ -27,6 +32,7 @@ class ModalConfig:
     force_window: str = 'Força'
     response_window: str = 'Exponencial'
     force_width: float = .03
+    force_taper: float = .25  # Tukey adaptativa: alpha (fração do contato em transição cosseno)
     exponential_end: float = .01
     force_channel: int = 0
     response_channel: int = 1
@@ -98,7 +104,9 @@ class ModalConfig:
             raise ValueError('Selecione canais distintos para força e aceleração.')
         if self.force_factor == 0 or self.response_factor == 0:
             raise ValueError('Fatores de conversão não podem ser zero.')
-        if self.force_window not in ('Força', 'Retangular', 'Hann') or self.response_window not in ('Exponencial', 'Retangular', 'Hann'):
+        if not 0 <= self.force_taper <= 1:
+            raise ValueError('O parâmetro alfa da janela Tukey deve estar entre 0 e 1.')
+        if self.force_window not in FORCE_WINDOWS or self.response_window not in ('Exponencial', 'Retangular', 'Hann'):
             raise ValueError('Janela desconhecida.')
         if self.polarity not in ('Absoluto', 'Positivo', 'Negativo'):
             raise ValueError('Polaridade desconhecida.')
@@ -255,10 +263,68 @@ class ImpactCapture:
         return result
 
 
-def windows(c):
+def contact_window(c, force):
+    """Adaptive Tukey force window from the zero crossings around the main pulse.
+
+    A boundary is the first sample, walking out from the peak, at or below the
+    noise floor (zero crossing, or return to noise when there is no crossing).
+
+    ``force`` is the original record (SI, unfiltered). Only its pretrigger
+    baseline is removed, so the detected contact does not depend on the
+    software band-pass. Weight 1 between the crossings that enclose the
+    peak, shaped as a Tukey window whose zeros fall on those crossings
+    (``force_taper`` = alpha: 0 rectangular, 1 Hann), zero elsewhere. The
+    hammer's opposite-sign ringing (tip mass after separation) and the
+    lobes around the pulse are removed.
+    The search is bounded by ``force_width`` after the trigger.
+    """
+    f = np.asarray(force, float)
+    if f.shape != (c.n,) or not np.isfinite(f).all():
+        raise ValueError('Registro de força inválido para a janela adaptativa.')
+    f = f-np.mean(f[:max(1, c.pre//2)])
+    lo = max(1, c.pre//2)
+    hi = min(c.n, c.pre+max(2, round(c.force_width*c.sample_rate))+1)
+    start = max(lo, c.pre-2)
+    peak = start+int(np.argmax(abs(f[start:hi])))
+    sign = 1. if f[peak] >= 0 else -1.
+    level = sign*f
+    # "Zero" is the noise floor: a slightly positive baseline must not stretch
+    # the contact across the pretrigger. 3 sigma of the early pretrigger, at
+    # least 0.5% of the peak.
+    floor = max(3*float(np.std(f[:max(2, c.pre//2)])), .005*float(level[peak]))
+    left = right = peak
+    while left > lo and level[left-1] > floor:
+        left -= 1
+    while right < hi-1 and level[right+1] > floor:
+        right += 1
+    closed = right < hi-1 or level[min(right+1, c.n-1)] <= floor
+    width = right-left+1
+    # Tukey over [crossing before, crossing after]: the crossing samples get
+    # weight 0, so no opposite-sign force survives; force_taper is alpha.
+    a, b = left-1, min(c.n, right+2)
+    window = np.zeros(c.n)
+    window[a:b] = tukey(right-left+3, c.force_taper)[:b-a]
+    info = {'start': int(left), 'end': int(right), 'peak': int(peak),
+            'contact_ms': float(width/c.sample_rate*1000),
+            'start_s': float((left-c.pre)/c.sample_rate), 'end_s': float((right-c.pre)/c.sample_rate),
+            'closed': bool(closed)}
+    return window, info
+
+
+def windows(c, force=None):
+    """Force and response windows. The adaptive Tukey needs the hit's
+    original force record; without it a nominal pulse window (trigger to
+    ``force_width``) stands in, e.g. for noise-power estimates."""
+    force_record = force
     force = np.ones(c.n)
     response = np.ones(c.n)
-    if c.force_window == 'Hann':
+    if c.force_window == 'Tukey adaptativa':
+        if force_record is not None:
+            force = contact_window(c, force_record)[0]
+        else:
+            force[:max(0, c.pre-2)] = 0
+            force[min(c.n, c.pre+round(c.force_width*c.sample_rate)):] = 0
+    elif c.force_window == 'Hann':
         force = np.hanning(c.n)
     elif c.force_window == 'Força':
         # Keep the pulse onset preceding the threshold, then taper the last 20%.
@@ -284,7 +350,7 @@ def exponential_alpha(c):
 
 def hit_spectra(c, force, acceleration):
     f, a = processed_signals(c, force, acceleration)
-    wf, wa = windows(c)
+    wf, wa = windows(c, force)
     return np.fft.rfft(f*wf), np.fft.rfft(a*wa), f*wf, a*wa
 
 
@@ -377,8 +443,16 @@ def analyze_hit(c, data):
         end = c.pre + round(c.force_width*c.sample_rate)
         if np.max(abs(f[max(c.pre, end-2):])) > .05*max(peak, 1e-30):
             issues.append('Força fora da janela (>5% do pico)')
+    contact = None
+    if c.force_window == 'Tukey adaptativa':
+        _, contact = contact_window(c, data[:, 1])
+        if not contact['closed']:
+            issues.append('Força não cruzou zero dentro da janela de busca; aumente a duração da janela de força')
+        elif contact['end']-contact['start']+1 < 3:
+            issues.append(f"Contato com {contact['end']-contact['start']+1} amostra(s): janela Tukey pouco resolvida; "
+                          'aumente a taxa de amostragem ou use ponteira mais macia')
     return {'F': F, 'A': A, 'force': windowed_f, 'acceleration': windowed_a,
-            'peak_N': peak, 'snr_dB': snr, 'tail_ratio': decay, 'issues': issues}
+            'peak_N': peak, 'snr_dB': snr, 'tail_ratio': decay, 'issues': issues, 'contact': contact}
 
 
 def acceleration_psd(c, spectrum):
@@ -404,7 +478,23 @@ def spectral_densities(c, hits):
             np.mean(A*np.conj(F), axis=0)*scale)
 
 
-def ensemble(c, hits):
+ESTIMATORS = ('H1', 'H2', 'Hv')
+
+
+def ensemble(c, hits, estimator='H1'):
+    """Averaged accelerance and ordinary coherence of the hits.
+
+    H1 = Sfa/Sff minimizes noise on the response (usual for impact tests:
+    unbiased by response noise, biased low by force noise). H2 = Saa/Saf
+    minimizes noise on the force (biased high by response noise, better
+    at resonances when the force is clean). |H1|/|H2| equals the coherence;
+    with one hit they are identical. Hv is the total-least-squares estimate
+    (noise on force and response); for one input it is the geometric mean:
+    |Hv| = sqrt(|H1|·|H2|) = sqrt(Saa/Sff), with the common phase of H1/H2
+    (Hv = H1/γ).
+    """
+    if estimator not in ESTIMATORS:
+        raise ValueError('Estimador da FRF deve ser H1, H2 ou Hv.')
     freq = np.fft.rfftfreq(c.n, 1/c.sample_rate)
     if not hits:
         return freq, np.full(len(freq), np.nan, complex), np.full(len(freq), np.nan)
@@ -415,7 +505,14 @@ def ensemble(c, hits):
     if c.analysis_band is not None:
         valid &= (freq >= c.analysis_band[0]) & (freq <= c.analysis_band[1])
     h1 = np.full(len(freq), np.nan, complex)
-    h1[valid] = af[valid]/ff[valid]
+    if estimator == 'H2':
+        valid &= abs(af) > 1e-30
+        h1[valid] = aa[valid]/np.conj(af[valid])
+    elif estimator == 'Hv':
+        valid &= abs(af) > 1e-30
+        h1[valid] = np.sqrt(aa[valid]/ff[valid])*af[valid]/abs(af[valid])
+    else:
+        h1[valid] = af[valid]/ff[valid]
     coherence = np.full(len(freq), np.nan)
     if len(hits) >= 2:
         coherence[valid] = np.clip(abs(af[valid])**2/(ff[valid]*aa[valid]), 0, 1)
@@ -435,8 +532,9 @@ def reliable_phase_bins(c, hits, h1, coherence):
 
 STATUSES = ('pendente', 'aceita', 'rejeitada', 'desabilitada')
 # Signal treatment applied to saved raw records; editable during a test.
-PROCESSING_KEYS = ('bandpass_enabled', 'low_cut', 'high_cut', 'force_window', 'force_width',
+PROCESSING_KEYS = ('bandpass_enabled', 'low_cut', 'high_cut', 'force_window', 'force_width', 'force_taper',
                    'response_window', 'exponential_end', 'averages')
+TREATMENT_KEYS = PROCESSING_KEYS[:-1]
 
 
 class ModalSession:
@@ -483,6 +581,9 @@ class ModalSession:
 
     def save_manifest(self):
         payload = {'schema': 2 if self.config.additional_accelerometers else 1, 'strategy': 'roving hammer', 'axis': '+Z (normal ao plano XY)',
+                   'signal_storage': 'NPZ: sinais brutos (sem linha de base, filtro ou janela); '
+                                     'force_raw/accelerations_raw em unidades do equipamento, '
+                                     'force_N/acceleration_m_s2 = bruto × fator; F/A são espectros derivados.',
                    'config': asdict(self.config), 'acquisition': self.metadata, 'records': self.records}
         temporary = self.directory/'session.tmp'
         temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
@@ -496,7 +597,8 @@ class ModalSession:
                   'trigger': {'threshold_N': self.config.threshold, 'polarity': self.config.polarity,
                               'offset_N': self.config.trigger_offset,
                               'double_hit_gap_s': self.config.double_hit_gap},
-                  **{key: analysis[key] for key in ('peak_N', 'snr_dB', 'tail_ratio', 'issues')}}
+                  **{key: analysis[key] for key in ('peak_N', 'snr_dB', 'tail_ratio', 'issues')},
+                  'contact': analysis.get('contact')}
         record['sensors'] = {s['name']: {k: a[k] for k in ('tail_ratio', 'issues')} for s, a in zip(self.config.sensors, analyses)}
         self.records.append(record)
         self.save_manifest()
@@ -509,8 +611,13 @@ class ModalSession:
             analysis['issues'] = [f"{s['name']}: {issue}" for s, a in zip(config.sensors, analyses) for issue in a['issues']]
         arrays = {} if len(analyses) == 1 else dict(accelerations_m_s2=data[:, 2:], responses_A=np.asarray([a['A'] for a in analyses]))
         filename = f'impacto_{uuid.uuid4().hex}.npz'
+        # The signals are always stored raw: no baseline removal, filter or window.
+        # *_raw are the equipment's engineering values; *_N / *_m_s2 = raw × factor.
+        factors = np.asarray([config.force_factor, *[s['factor'] for s in config.sensors]], float)
+        raw = data[:, 1:]/factors
         np.savez_compressed(self.directory/filename, time=data[:, 0], force_N=data[:, 1],
-                            acceleration_m_s2=data[:, 2], F=analysis['F'], A=analysis['A'], **arrays)
+                            acceleration_m_s2=data[:, 2], force_raw=raw[:, 0], accelerations_raw=raw[:, 1:],
+                            conversion_factors=factors, F=analysis['F'], A=analysis['A'], **arrays)
         return filename, analysis, analyses
 
     def hits(self, point, sensor=0):
@@ -600,6 +707,7 @@ class ModalSession:
         for record, (filename, analysis, analyses) in zip(self.records, files):
             record['file'] = filename
             record.update({key: analysis[key] for key in ('peak_N', 'snr_dB', 'tail_ratio', 'issues')})
+            record['contact'] = analysis.get('contact')
             record['sensors'] = {s['name']: {k: a[k] for k in ('tail_ratio', 'issues')} for s, a in zip(updated.sensors, analyses)}
         self.config = updated
         self.metadata.setdefault('processing_changes', []).append({
@@ -637,7 +745,13 @@ class ModalSession:
                 suffix = '' if i == 0 else f'_acelerometro_{i+1}'
                 # Appended column: unwrapped only where excited and coherent (NaN elsewhere).
                 unwrapped = unwrap_deg(h1, reliable_phase_bins(self.config, hits, h1, coherence))
+                # H2 and Hv columns are appended: earlier columns keep their positions.
+                h2 = ensemble(self.config, hits, 'H2')[1]
+                hv = ensemble(self.config, hits, 'Hv')[1]
                 np.savetxt(self.directory/f'frf_ponto_{index}{suffix}.csv',
-                           np.column_stack([freq, h1.real, h1.imag, abs(h1), np.angle(h1, deg=True), coherence, unwrapped]),
+                           np.column_stack([freq, h1.real, h1.imag, abs(h1), np.angle(h1, deg=True), coherence, unwrapped,
+                                            h2.real, h2.imag, abs(h2), np.angle(h2, deg=True),
+                                            hv.real, hv.imag, abs(hv), np.angle(hv, deg=True)]),
                            delimiter=';', header='Hz;H1_real_m_s2_N;H1_imag_m_s2_N;H1_modulo_m_s2_N;fase_graus;coerencia;'
-                           'fase_desdobrada_graus', comments='')
+                           'fase_desdobrada_graus;H2_real_m_s2_N;H2_imag_m_s2_N;H2_modulo_m_s2_N;H2_fase_graus;'
+                           'Hv_real_m_s2_N;Hv_imag_m_s2_N;Hv_modulo_m_s2_N;Hv_fase_graus', comments='')

@@ -46,6 +46,16 @@ altera filtro, janelas e meta de médias durante o ensaio, reprocessando as bati
 salvas. No pós-processamento, a aba **Coerências** mostra e analisa a coerência de
 cada FRF. Detalhes em [ANALISE_MODAL.md](ANALISE_MODAL.md).
 
+A janela de força **Tukey adaptativa** se ajusta a cada batida, entre os cruzamentos por
+zero em torno do pico, removendo a força de sinal oposto antes e depois do contato.
+Os sinais de cada batida são sempre salvos brutos (sem filtro ou janela). No
+pós-processamento é possível trocar filtro e janelas e recalcular a partir deles sem
+alterar o ensaio, ou aplicar o novo tratamento ao ensaio.
+
+A FRF pode ser vista como **H1**, **H2**, **Hv** = √(H1·H2) ou sobrepostas no Monitor de
+impactos. No pós-processamento, você escolhe qual delas entra no ajuste modal. Os arquivos
+`frf_ponto_*.csv` trazem as três.
+
 A interface de monitoramento da ponte foi incorporada de `MonitorPonte.zip`.
 Abra **iniciar_ponte.bat** (ou execute `monitorar_ponte.py` no PyCharm) para
 usar a imagem da ponte, posicionar sensores, aplicar o passa-banda e consultar

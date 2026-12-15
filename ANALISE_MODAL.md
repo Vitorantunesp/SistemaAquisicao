@@ -110,6 +110,7 @@ ajustado em **Configurar trigger…**.
 | Sinal | Janela | Comportamento |
 |---|---|---|
 | Martelo | Força (padrão) | Mantém pré-trigger e pulso; fecha após a duração configurada, com transição cosseno nos últimos 20% do pós-trigger da janela. |
+| Martelo | Tukey adaptativa | Ajustada a cada batida: janela de Tukey entre os cruzamentos por zero que cercam o pico. Remove a força de sinal oposto antes e depois do contato. Detalhes abaixo. |
 | Martelo e aceleração | Retangular | Usa todo o registro sem atenuação. Adequada quando o transitório termina no registro. |
 | Martelo e aceleração | Hann | Atenua as extremidades; pode diminuir muito um impacto próximo ao início. |
 | Martelo e aceleração | Exponencial comum | Valor 1 no trigger, com continuação exponencial no pré-trigger, decaindo até o resíduo final escolhido; 0,01 corresponde a 1%. Multiplica também a janela de força. |
@@ -120,6 +121,41 @@ corrigida; aquisição e pós-processamento compartilham o mesmo cálculo de jan
 e a identificação considera a constante da exponencial comum,
 descrita abaixo. Para resultados quantitativos, prefira registrar
 todo o decaimento e conferir o efeito das janelas.
+
+### Janela de força Tukey adaptativa
+
+Ao bater, o sensor de força mostra pequenas parcelas de sinal oposto antes e depois
+do pulso. Depois da separação da ponta, a massa à frente do sensor continua vibrando
+e o sensor registra essa força de inércia, que não chega à estrutura. Antes do pulso,
+lóbulos costumam vir do filtro digital do conversor do equipamento. A janela adaptativa
+mantém apenas o contato principal de cada batida:
+
+1. Usa a força **original** (sem o passa-banda do programa), com a linha de base do
+   pré-trigger removida, para que o contato detectado não dependa do filtro escolhido.
+2. Procura o pico entre o trigger e a **duração da janela de força**, que passa a ser o
+   limite de busca. O sinal do pico define a polaridade (martelo positivo ou negativo).
+3. A partir do pico, anda para trás e para frente até o primeiro valor no nível de zero:
+   cruzamento por zero, ou retorno ao ruído quando não há cruzamento (3 desvios do ruído
+   do pré-trigger, no mínimo 0,5% do pico).
+4. Aplica uma janela de Tukey com zeros nesses dois pontos. O parâmetro **alfa** (padrão
+   0,25) é a fração do contato em transição cosseno: 0 equivale a retangular entre os
+   cruzamentos e 1 a Hann. Fora do contato o peso é zero, então não resta força de sinal oposto.
+5. A janela é aplicada à força já filtrada, como as demais. Com resposta exponencial, a
+   exponencial também multiplica a força.
+
+Cada batida registra a duração do contato em ms e os instantes de início e fim relativos
+ao trigger. Esses dados aparecem no painel de qualidade do Monitor e no `session.json`
+(`contact`). Há alertas quando a força não volta a zero dentro da busca (aumente a duração
+da janela de força) e quando o contato tem menos de 3 amostras. Nesse caso, a posição do
+cruzamento tem incerteza de uma amostra e a transição Tukey quase não age: aumente a
+taxa de amostragem ou use ponteira mais macia. O impacto duplo continua sendo verificado
+no sinal original, então a janela não esconde uma segunda batida.
+
+Efeitos na FRF: o acelerômetro não recebe a mesma janela. Remover lóbulos aumenta um pouco
+a área do pulso, e a H1 em baixa frequência cai aproximadamente nessa proporção. Perto do
+corte da banda, a mudança no espectro da força é maior. Para conferir, calcule o mesmo
+ensaio com **Força** e com **Tukey adaptativa** no pós-processamento e compare as FRFs e
+as coerências na banda útil.
 
 Referência para escolha das janelas: [NI — Understanding FFTs and Windowing](https://www.ni.com/en/shop/data-acquisition/measurement-fundamentals/analog-fundamentals/understanding-ffts-and-windowing.html).
 
@@ -164,14 +200,48 @@ Referência para escolha das janelas: [NI — Understanding FFTs and Windowing](
 - Os critérios são heurísticos, não certificam a batida e não a rejeitam automaticamente.
   Perdas de amostras, descontinuidade temporal e valores não finitos cancelam a captura.
 
+### Estimadores H1, H2 e Hv
+
+A FRF média das batidas aceitas pode ser estimada de duas formas, a partir das
+mesmas densidades espectrais:
+
+| Estimador | Fórmula | Quando usar |
+|---|---|---|
+| **H1** (padrão) | Sfa/Sff | Ruído na resposta não o enviesa; ruído na força o puxa para baixo. É o usual em ensaios de impacto, em que a força tem alta relação sinal/ruído. |
+| **H2** | Saa/Saf | Ruído na força não o enviesa; ruído na resposta o puxa para cima. Pode representar melhor os picos de ressonância quando a resposta domina e a força é limpa. |
+| **Hv** | √(Saa/Sff) com a fase de Sfa | Estimativa de mínimos quadrados totais: considera ruído na força **e** na resposta. Com um acelerômetro por FRF, é a média geométrica √(\|H1\|·\|H2\|), com a mesma fase. Fica sempre entre H1 e H2. |
+
+Sff e Saa são as autoespectrais médias da força e da aceleração, e Sfa a espectral
+cruzada. A coerência é |H1|/|H2| = γ². Portanto, H2 ≥ H1 em módulo, e as duas coincidem
+onde a coerência é 1 e em ensaios com uma única batida. A fase é a mesma nas duas, pois
+Saa é real; só o módulo difere. O mesmo vale para Hv = H1/γ. Onde as curvas se afastam, a coerência é baixa: tipicamente
+em antirressonâncias e em faixas em que a resposta é só ruído, onde a H2 cresce muito.
+
+- **Monitor de impactos:** o campo **Estimador** mostra H1, H2, Hv, **H1 e H2** ou **H1, H2 e Hv**
+  sobrepostas (H1 em verde, H2 em laranja, Hv em azul-claro), em todas as visualizações da FRF. A escala vertical
+  acompanha a curva principal. A curva sobreposta pode ampliá-la em até metade da
+  amplitude da principal, e o restante fica cortado na borda do gráfico.
+- **Pós-processamento:** **Estimador da FRF (ajuste e comparação)**, no grupo de tratamento,
+  define qual FRF entra na identificação modal e na comparação medida × ajustada. A coerência
+  não muda. A escolha fica registrada em `treatment.estimator` no resultado e no relatório.
+  Com H2, os alertas lembram de comparar com a H1.
+
 ## Arquivos
 
 - `session.json`: geometria, configuração congelada, canais, fatores, pontos,
   arquivos de captura, critérios de qualidade e decisões de revisão.
-- `impacto_<id>.npz`: tempo original, força em N, aceleração em m/s² e espectros
-  complexos janelados. Todas as capturas completas são salvas antes da revisão.
+- `impacto_<id>.npz`: os sinais são **sempre salvos brutos**, sem remoção de linha de
+  base, filtro ou janela: `time`; `force_raw` e `accelerations_raw` nas unidades de
+  engenharia informadas pelo equipamento; `conversion_factors` (martelo e acelerômetros);
+  `force_N`, `acceleration_m_s2` (e `accelerations_m_s2` com vários sensores) = bruto × fator.
+  `F`, `A` (e `responses_A`) são espectros derivados com o tratamento vigente, usados
+  na aquisição. O pós-processamento sempre recalcula a partir dos sinais brutos.
+  Todas as capturas completas são salvas antes da revisão. Arquivos de versões anteriores
+  (sem `*_raw`) continuam válidos: seus sinais em N e m/s² também não têm filtro nem janela.
 - `frf_ponto_<índice>.csv`: frequência, partes real e imaginária da H1, módulo,
-  fase em graus e coerência. O índice corresponde à ordem dos pontos em `session.json`.
+  fase em graus, coerência, fase desdobrada e, nas últimas colunas, a H2 e depois a Hv
+  (partes real e imaginária, módulo e fase de cada uma). As colunas anteriores mantêm suas posições. O índice
+  corresponde à ordem dos pontos em `session.json`.
 - **Exportar sinais da batida selecionada**: CSV com tempo, força e aceleração.
   Com filtro ativado, inclui as colunas originais e as colunas de força e aceleração
   filtradas, identificadas no cabeçalho.
@@ -283,9 +353,18 @@ Na aba **3. Pós-processamento modal**, após parar a aquisição ou abrir um en
 1. Defina a faixa de análise em Hz, a coerência mínima (padrão 0,8) e o mínimo de
    batidas aceitas por ponto (padrão 2). Pontos sem dados suficientes são excluídos
    e identificados nos alertas; suas amplitudes não são preenchidas com zero.
-2. Escolha o resíduo da exponencial comum: 0,01 por padrão; 1 usa sinais sem janela.
-   O pós-processamento sempre recalcula as FRFs dos sinais originais das batidas
-   **atualmente aceitas**. As janelas usadas na aquisição e suas FRFs permanecem intactas.
+2. Ajuste o **Tratamento dos sinais no pós-processamento**: passa-banda (ativação e
+   cortes), janela da força (Força, Tukey adaptativa, Retangular, Hann), duração/busca
+   da janela de força, alfa da Tukey, janela da resposta (Exponencial, Retangular, Hann)
+   e o resíduo da exponencial comum (0,01 por padrão; 1 equivale a sem janela). Os campos
+   partem dos valores do ensaio. Uma resposta Hann do ensaio entra como Retangular, porque
+   Hann na resposta enviesa amortecimentos; ela continua disponível como escolha explícita,
+   com alerta. O pós-processamento sempre recalcula as FRFs dos **sinais brutos** das batidas
+   **atualmente aceitas**. O ensaio, suas janelas e suas FRFs de aquisição permanecem
+   intactos. A faixa do ajuste precisa ficar dentro do passa-banda escolhido.
+   **Restaurar valores do ensaio** volta aos parâmetros gravados. **Aplicar este tratamento
+   ao ensaio…** grava-os no ensaio e reprocessa as batidas, como **Tratamento dos sinais…**
+   no Monitor. Resultados, relatório e `modos.json` registram o tratamento usado (`treatment`).
 3. Deixe os candidatos vazios para detecção de picos, ou informe frequências
    iniciais separadas por `;`, por exemplo `35; 90`. Ajuste a proeminência dos
    picos e o máximo de candidatos automáticos (até 12). Picos são candidatos,

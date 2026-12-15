@@ -108,7 +108,8 @@ def build_settings(owner, geometry_class):
         ('duration', 'Duração total do bloco [s]', .01, 600),
         ('pretrigger', 'Pré-trigger [s]', .001, 60),
         ('threshold', 'Trigger de força [N]', 1e-8, 1e9),
-        ('force_width', 'Janela de força após trigger [s]', .0001, 60),
+        ('force_width', 'Janela de força após trigger / busca do contato [s]', .0001, 60),
+        ('force_taper', 'Alfa da Tukey adaptativa (0 retangular, 1 Hann)', 0, 1),
         ('exponential_end', 'Resíduo da exponencial (1 = sem atenuação)', .0001, 1)]:
         owner.fields[key] = owner.number(getattr(c, key), low, high, 8 if key == 'threshold' else 6)
         form.addRow(label, owner.fields[key])
@@ -118,7 +119,7 @@ def build_settings(owner, geometry_class):
     owner.fields['duration'].valueChanged.connect(owner.update_block_summary)
     owner.update_block_summary()
     for key, title, options in [('polarity', 'Polaridade do trigger', ['Absoluto', 'Positivo', 'Negativo']),
-                                ('force_window', 'Janela do martelo', ['Força', 'Retangular', 'Hann']),
+                                ('force_window', 'Janela do martelo', ['Força', 'Tukey adaptativa', 'Retangular', 'Hann']),
                                 ('response_window', 'Janela da resposta', ['Exponencial', 'Retangular', 'Hann'])]:
         box = QComboBox()
         box.addItems(options)

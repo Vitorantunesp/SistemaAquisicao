@@ -7,9 +7,10 @@ from PyQt6.QtCore import QPointF, Qt, QTimer, QRectF
 from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QDoubleSpinBox, QSpinBox, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
-    QComboBox, QSplitter, QSlider, QTabWidget, QFileDialog)
+    QComboBox, QSplitter, QSlider, QTabWidget, QFileDialog, QGroupBox, QCheckBox, QMessageBox)
 
 from ads1800_app.modal_post import PostSettings, StabilitySettings, prepare_data, fit_modes, export_results
+from ads1800_app.modal import FORCE_WINDOWS, RESPONSE_WINDOWS
 from ads1800_app.modal_ema import identify_ema, reconstruct_ema
 from ads1800_app.ui.stabilization import StabilizationCanvas
 from ads1800_app.ui.modal_coherence_view import CoherencePage
@@ -185,6 +186,7 @@ class PostPanel(QWidget):
             tolerances.addWidget(box)
         grid.addWidget(QLabel('Tolerâncias entre ordens adjacentes'), 6, 2)
         grid.addLayout(tolerances, 7, 2)
+        grid.addWidget(self.make_treatment(), 8, 0, 1, 3)
         layout.addWidget(self.controls)
         reference_row = QHBoxLayout()
         self.identification = QComboBox()
@@ -247,7 +249,8 @@ class PostPanel(QWidget):
         animation.addWidget(amplitude)
         right_box.addLayout(animation)
         comparison_row = QHBoxLayout()
-        comparison_row.addWidget(QLabel('FRF azul: medida · laranja: ajustada'))
+        self.comparison_legend = QLabel('FRF azul: medida · laranja: ajustada')
+        comparison_row.addWidget(self.comparison_legend)
         self.point = QComboBox()
         self.point.currentIndexChanged.connect(self.show_comparison)
         comparison_row.addWidget(self.point)
@@ -295,6 +298,117 @@ class PostPanel(QWidget):
         splitter.setSizes([460, 800])
         layout.addWidget(splitter, 1)
 
+    def make_treatment(self):
+        """Treatment recomputed from the raw signals; the test itself is unchanged."""
+        box = QGroupBox('Tratamento dos sinais no pós-processamento — recalculado dos sinais brutos, '
+                        'sem alterar o ensaio')
+        grid = QGridLayout(box)
+        self.treatment = {}
+        self.treatment['bandpass_enabled'] = QCheckBox('Passa-banda')
+        for col, (key, label, low, high, digits) in enumerate([
+                ('low_cut', 'Corte inferior [Hz]', .0001, 1e6, 3), ('high_cut', 'Corte superior [Hz]', .0001, 1e6, 3)], 1):
+            w = QDoubleSpinBox()
+            w.setDecimals(digits)
+            w.setRange(low, high)
+            self.treatment[key] = w
+            grid.addWidget(QLabel(label), 0, col)
+            grid.addWidget(w, 1, col)
+        grid.addWidget(self.treatment['bandpass_enabled'], 1, 0)
+        self.treatment['force_window'] = QComboBox()
+        self.treatment['force_window'].addItems(FORCE_WINDOWS)
+        self.treatment['response_window'] = QComboBox()
+        self.treatment['response_window'].addItems(RESPONSE_WINDOWS)
+        width = QDoubleSpinBox()
+        width.setDecimals(5)
+        width.setRange(.00001, 600)
+        taper = QDoubleSpinBox()
+        taper.setDecimals(3)
+        taper.setRange(0, 1)
+        taper.setSingleStep(.05)
+        taper.setToolTip('Fração do contato em transição cosseno: 0 = retangular entre os cruzamentos por zero, 1 = Hann.')
+        self.treatment['force_width'] = width
+        self.treatment['force_taper'] = taper
+        for col, (key, label) in enumerate([('force_window', 'Janela da força'),
+                                            ('force_width', 'Duração / busca da janela de força [s]'),
+                                            ('force_taper', 'Alfa da Tukey adaptativa'),
+                                            ('response_window', 'Janela da resposta')]):
+            grid.addWidget(QLabel(label), 2, col)
+            grid.addWidget(self.treatment[key], 3, col)
+        for w in self.treatment.values():
+            signal = w.toggled if isinstance(w, QCheckBox) else w.currentIndexChanged if isinstance(w, QComboBox) else w.valueChanged
+            signal.connect(self.treatment_changed)
+        self.estimator = QComboBox()
+        self.estimator.addItems(['H1', 'H2', 'Hv'])
+        self.estimator.setToolTip('Estimador da FRF usado no ajuste e na comparação. H1 = Sfa/Sff (padrão); '
+                                  'H2 = Saa/Saf; Hv = √(H1·H2), ruído nos dois canais. A coerência não depende da escolha.')
+        self.estimator.currentIndexChanged.connect(self.treatment_changed)
+        grid.addWidget(QLabel('Estimador da FRF (ajuste e comparação)'), 4, 0)
+        grid.addWidget(self.estimator, 4, 1)
+        self.restore_treatment = QPushButton('Restaurar valores do ensaio')
+        self.restore_treatment.clicked.connect(lambda: self.load_treatment(self.session.config) if self.session else None)
+        grid.addWidget(self.restore_treatment, 1, 3)
+        self.apply_treatment = QPushButton('Aplicar este tratamento ao ensaio…')
+        self.apply_treatment.setToolTip('Grava o tratamento no ensaio e reprocessa as batidas salvas '
+                                        '(o mesmo que Tratamento dos sinais… no Monitor).')
+        self.apply_treatment.clicked.connect(self.apply_to_session)
+        grid.addWidget(self.apply_treatment, 0, 3)
+        return box
+
+    def load_treatment(self, config):
+        for w in self.treatment.values():
+            w.blockSignals(True)
+        self.treatment['bandpass_enabled'].setChecked(config.bandpass_enabled)
+        for key in ('low_cut', 'high_cut', 'force_width', 'force_taper'):
+            self.treatment[key].setValue(getattr(config, key))
+        self.treatment['force_window'].setCurrentText(config.force_window)
+        # As before, a Hann response from the test is not carried into the fit
+        # (it biases damping); it stays available as an explicit choice.
+        self.treatment['response_window'].setCurrentText('Retangular' if config.response_window == 'Hann' else config.response_window)
+        for w in self.treatment.values():
+            w.blockSignals(False)
+        self.fields['exponential_end'].blockSignals(True)
+        self.fields['exponential_end'].setValue(config.exponential_end if config.response_window == 'Exponencial' else 1)
+        self.fields['exponential_end'].blockSignals(False)
+        self.treatment_changed()
+
+    def treatment_values(self):
+        t = self.treatment
+        return dict(bandpass_enabled=t['bandpass_enabled'].isChecked(), low_cut=t['low_cut'].value(),
+                    high_cut=t['high_cut'].value(), force_window=t['force_window'].currentText(),
+                    force_width=t['force_width'].value(), force_taper=t['force_taper'].value(),
+                    response_window=t['response_window'].currentText())
+
+    def settings(self):
+        return PostSettings(**{k: w.value() for k, w in self.fields.items()}, **self.treatment_values(),
+                            estimator=self.estimator.currentText())
+
+    def treatment_changed(self, *_):
+        t = self.treatment
+        for key in ('low_cut', 'high_cut'):
+            t[key].setEnabled(t['bandpass_enabled'].isChecked())
+        t['force_taper'].setEnabled(t['force_window'].currentText() == 'Tukey adaptativa')
+        t['force_width'].setEnabled(t['force_window'].currentText() in ('Força', 'Tukey adaptativa'))
+        self.fields['exponential_end'].setEnabled(t['response_window'].currentText() == 'Exponencial')
+        self.invalidate()
+
+    def apply_to_session(self):
+        owner = self.owner
+        if self.session is None or owner.busy:
+            return
+        if owner.capture and owner.capture.armed:
+            owner.error(ValueError('Cancele a espera do trigger antes de alterar o tratamento do ensaio.'))
+            return
+        values = dict(self.treatment_values(), averages=self.session.config.averages,
+                      exponential_end=self.fields['exponential_end'].value())
+        if values['response_window'] == 'Exponencial' and values['exponential_end'] == 1:
+            values['response_window'] = 'Retangular'
+        answer = QMessageBox.question(self, 'Aplicar tratamento ao ensaio',
+                                      'Gravar este tratamento no ensaio e reprocessar todas as batidas salvas? '
+                                      'Médias, coerências e FRFs da aquisição passam a usá-lo.')
+        if answer == QMessageBox.StandardButton.Yes:
+            from ads1800_app.ui.modal_review import apply_processing
+            apply_processing(owner, values)
+
     def set_session(self, session):
         self.session = session
         self.reference.blockSignals(True)
@@ -312,8 +426,7 @@ class PostPanel(QWidget):
             if session.config.analysis_band:
                 self.fields['fmin'].setValue(session.config.analysis_band[0])
                 self.fields['fmax'].setValue(session.config.analysis_band[1])
-            self.fields['exponential_end'].setValue(session.config.exponential_end
-                if session.config.response_window == 'Exponencial' else 1)
+            self.load_treatment(session.config)
         self.invalidate()
 
     def reference_changed(self, *_):
@@ -382,6 +495,9 @@ class PostPanel(QWidget):
         self.export.setEnabled(allowed and self.result is not None)
         self.report_button.setEnabled(allowed and self.result is not None and bool(self.result['modes']))
         self.apply_poles.setEnabled(allowed and self.result is not None and '_ema_context' in self.result)
+        self.apply_treatment.setEnabled(self.session is not None and not busy and
+                                        not (self.owner.capture and self.owner.capture.armed))
+        self.restore_treatment.setEnabled(self.session is not None and not busy)
         self.stability_canvas.setEnabled(not busy)
         self.coherence.refresh(busy)
 
@@ -389,8 +505,10 @@ class PostPanel(QWidget):
         if self.session is None or self.owner.busy or self.owner.controller and self.owner.controller.running:
             return
         try:
-            settings = PostSettings(**{k: w.value() for k, w in self.fields.items()})
+            settings = self.settings()
             settings.validate(self.session.config.sample_rate/2)
+            from ads1800_app.modal_post import treatment_config
+            treatment_config(self.session.config, settings)  # validates filter and windows
             seeds = [float(x.strip().replace(',', '.')) for x in self.seeds.text().split(';')] if self.seeds.text().strip() else None
         except Exception as exc:
             self.owner.error(exc)
@@ -442,6 +560,8 @@ class PostPanel(QWidget):
             matrix = np.asarray(result['auto_mac'])
             self.mac_label.setText('Auto-MAC (linhas/colunas = modos):\n'+'\n'.join('  '.join(f'{v:.3f}' for v in row) for row in matrix))
         self.coherence.set_from_result(result)
+        estimator = (result.get('treatment') or {}).get('estimator', 'H1')
+        self.comparison_legend.setText(f'FRF azul: medida ({estimator}) · laranja: ajustada')
         self.show_comparison()
 
     def select_mode(self, row, column=0):
@@ -471,8 +591,10 @@ class PostPanel(QWidget):
         i = self.point.currentIndex()
         r = self.result
         maximum = r['settings']['fmax']
-        if self.session.config.bandpass_enabled:
-            maximum = min(maximum, self.session.config.high_cut)
+        treatment = r.get('treatment') or {'bandpass_enabled': self.session.config.bandpass_enabled,
+                                            'high_cut_hz': self.session.config.high_cut}
+        if treatment['bandpass_enabled']:
+            maximum = min(maximum, treatment['high_cut_hz'])
         mask = (r['frequency'] >= r['settings']['fmin']) & (r['frequency'] <= maximum)
         x = r['frequency'][mask]
         view = self.frf_view.currentIndex()
@@ -537,9 +659,13 @@ class PostPanel(QWidget):
                           'accelerometers': self.session.config.sensors},
                           identification='MIMO' if self.identification.currentIndex() == 1 else 'MISO',
                           reference_accelerometer=None if self.identification.currentIndex() == 1 else self.session.config.sensors[self.reference.currentIndex()],
-                          bandpass={'enabled': self.session.config.bandpass_enabled,
-                                    'low_hz': self.session.config.low_cut, 'high_hz': self.session.config.high_cut,
-                                    'method': 'Butterworth SOS causal; protótipo ordem 4; antes do janelamento'})
+                          bandpass={'enabled': self.result['treatment']['bandpass_enabled'],
+                                    'low_hz': self.result['treatment']['low_cut_hz'], 'high_hz': self.result['treatment']['high_cut_hz'],
+                                    'method': 'Butterworth SOS causal; protótipo ordem 4; antes do janelamento'}
+                          if self.result.get('treatment') else
+                          {'enabled': self.session.config.bandpass_enabled,
+                           'low_hz': self.session.config.low_cut, 'high_hz': self.session.config.high_cut,
+                           'method': 'Butterworth SOS causal; protótipo ordem 4; antes do janelamento'})
             export_results(report, directory)
             self.summary.setText(f'Resultados salvos em {directory}')
         except Exception as exc:

@@ -82,14 +82,14 @@ def build_setup_layout(owner):
     quality.addRow(owner.quality_label)
     win = _group(left, 'Janelamento da última batida')
     owner.force_window = QComboBox()
-    owner.force_window.addItems(['Força', 'Retangular'])
+    owner.force_window.addItems(['Força', 'Tukey adaptativa', 'Retangular'])
     owner.force_width = owner.number(.03, .000001, 60)
     owner.force_width.setDecimals(6)
     owner.response_window = QComboBox()
     owner.response_window.addItems(['Retangular', 'Exponencial'])
     owner.exponential_end = owner.number(.01, .001, 1)
     owner.exponential_end.setDecimals(4)
-    for title, control in [('Janela de força', owner.force_window), ('Duração após trigger [s]', owner.force_width),
+    for title, control in [('Janela de força', owner.force_window), ('Duração após trigger / busca [s]', owner.force_width),
                            ('Janela da resposta', owner.response_window), ('Resíduo exponencial', owner.exponential_end)]:
         win.addRow(title, control)
     owner.window_hint = QLabel('Região verde = peso da janela.\nAguardando a primeira batida.')

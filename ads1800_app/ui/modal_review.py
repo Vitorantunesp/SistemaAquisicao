@@ -156,11 +156,15 @@ class ProcessingDialog(QDialog):
         form.addRow('Corte inferior [Hz]', self.low_cut)
         form.addRow(f'Corte superior [Hz] (< {nyquist:g})', self.high_cut)
         self.force_window = QComboBox()
-        self.force_window.addItems(['Força', 'Retangular', 'Hann'])
+        self.force_window.addItems(['Força', 'Tukey adaptativa', 'Retangular', 'Hann'])
         self.force_window.setCurrentText(config.force_window)
         form.addRow('Janela do martelo', self.force_window)
         self.force_width = self._number(config.force_width, 1/config.sample_rate, config.duration, 6)
-        form.addRow('Janela de força após trigger [s]', self.force_width)
+        form.addRow('Janela de força após trigger / busca do contato [s]', self.force_width)
+        self.force_taper = self._number(config.force_taper, 0, 1, 3)
+        self.force_taper.setToolTip('Tukey adaptativa: fração do contato em transição cosseno '
+                                    '(0 = retangular entre os cruzamentos por zero; 1 = Hann).')
+        form.addRow('Alfa da Tukey adaptativa', self.force_taper)
         self.response_window = QComboBox()
         self.response_window.addItems(['Exponencial', 'Retangular', 'Hann'])
         self.response_window.setCurrentText(config.response_window)
@@ -188,7 +192,7 @@ class ProcessingDialog(QDialog):
     def values(self):
         return dict(bandpass_enabled=self.bandpass.isChecked(), low_cut=self.low_cut.value(),
                     high_cut=self.high_cut.value(), force_window=self.force_window.currentText(),
-                    force_width=self.force_width.value(), response_window=self.response_window.currentText(),
+                    force_width=self.force_width.value(), force_taper=self.force_taper.value(), response_window=self.response_window.currentText(),
                     exponential_end=self.exponential_end.value(), averages=self.averages.value())
 
 
@@ -227,7 +231,7 @@ def apply_processing(owner, values):
             # Keep the form coherent for the next test (the assistant keeps its own values).
             for key in ('force_window', 'response_window'):
                 owner.fields[key].setCurrentText(getattr(c, key))
-            for key in ('force_width', 'exponential_end', 'low_cut', 'high_cut'):
+            for key in ('force_width', 'exponential_end', 'low_cut', 'high_cut', 'force_taper'):
                 owner.fields[key].setValue(getattr(c, key))
             owner.bandpass.setChecked(c.bandpass_enabled)
             owner.averages.setValue(c.averages)

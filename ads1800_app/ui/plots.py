@@ -72,6 +72,7 @@ class ChannelCanvas(QWidget):
         self.frequency_markers = []
         self.wrap_period = None  # e.g. 360 for principal phase in degrees
         self.log_x = False  # logarithmic horizontal axis (positive x only)
+        self.overlays = []  # extra curves on the same x: [(values, color)], drawn beneath the main one
         self.empty_message = 'Aguardando amostras...'
         self.setMouseTracking(True)
 
@@ -193,25 +194,34 @@ class ChannelCanvas(QWidget):
         self.paint_signal_region(painter)
         painter.restore()
         painter.setClipRect(rect)
-        painter.setPen(QPen(QColor(self.color), 1.4))
+        for values, color in self.overlays:
+            if len(values) == len(self.times):
+                self.paint_curve(painter, rect, np.asarray(values, float), color)
+        self.paint_curve(painter, rect, self.values, self.color)
+        self.paint_frequency_markers(painter)
+
+    def paint_curve(self, painter, rect, values, color):
+        logarithmic = self._log_active()
+        y0, y1 = self.y_range
+        bottom = rect.bottom()
+        painter.setPen(QPen(QColor(color), 1.4))
         points = QPolygonF()
         previous = None
-        for i in envelope_indices(self.values, max(1, int(rect.width()))):
+        for i in envelope_indices(values, max(1, int(rect.width()))):
             if logarithmic and self.times[i] <= 0:
                 continue  # zero frequency has no position on a log axis
             # A wrapped phase (±180°) splits the curve instead of a vertical segment.
-            if not np.isfinite(self.values[i]) or (self.wrap_period and previous is not None
-                                                   and abs(self.values[i]-previous) > self.wrap_period/2):
+            if not np.isfinite(values[i]) or (self.wrap_period and previous is not None
+                                              and abs(values[i]-previous) > self.wrap_period/2):
                 painter.drawPolyline(points)
                 points = QPolygonF()
                 previous = None
-                if not np.isfinite(self.values[i]):
+                if not np.isfinite(values[i]):
                     continue
-            previous = self.values[i]
+            previous = values[i]
             points.append(QPointF(self.x_to_px(self.times[i], rect),
-                                  bottom - (self.values[i] - y0) / (y1 - y0) * rect.height()))
+                                  bottom - (values[i] - y0) / (y1 - y0) * rect.height()))
         painter.drawPolyline(points)
-        self.paint_frequency_markers(painter)
 
     def paint_signal_region(self, painter):
         """Optional acquisition-window background, beneath the signal trace."""
