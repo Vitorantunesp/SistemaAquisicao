@@ -66,6 +66,18 @@ class TickTests(unittest.TestCase):
         app.processEvents()
 
 
+class NormalizedTests(unittest.TestCase):
+    def test_normalized_percent(self):
+        from ads1800_app.ui.modal import normalized_percent
+        freq = np.array([0., 10, 20, 30])
+        amplitude = np.array([2., 4, 1, 8])
+        original = amplitude.copy()
+        np.testing.assert_allclose(normalized_percent(freq, amplitude), [25, 50, 12.5, 100])
+        np.testing.assert_allclose(normalized_percent(freq, amplitude, 20), [50, 100, 25, 200])  # max in shown band
+        np.testing.assert_array_equal(amplitude, original)
+        self.assertTrue(np.isnan(normalized_percent(freq, np.zeros(4))).all())
+
+
 class ScaleUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -114,6 +126,26 @@ class ScaleUiTests(unittest.TestCase):
                 window.axis_x['fft_force'].setCurrentText('Log')
                 self.assertTrue(fft.y_log_labels and fft.log_x)
                 np.testing.assert_allclose(fft.values, log10_positive(linear), equal_nan=True)
+                # Normalized force spectrum: display only, % of the maximum in the shown band.
+                window.axis_y['fft_force'].setCurrentText('Linear')
+                frf_before = np.array(frf.values)
+                record = window.session.records[0]
+                with np.load(window.session.directory/record['file']) as saved:
+                    stored_F = np.array(saved['F'])
+                newtons = np.array(fft.values)
+                window.force_normalized.setChecked(True)
+                self.assertAlmostEqual(float(np.nanmax(fft.values)), 100)
+                np.testing.assert_allclose(fft.values, newtons/np.nanmax(newtons)*100)
+                self.assertIn('[%]', window.plot_labels['fft_force'].text())
+                window.axis_y['fft_force'].setCurrentText('Log')  # % on decades: max at log10(100) = 2
+                self.assertAlmostEqual(float(np.nanmax(fft.values)), 2)
+                np.testing.assert_allclose(frf.values, frf_before, equal_nan=True)  # FRF unchanged
+                with np.load(window.session.directory/record['file']) as saved:
+                    np.testing.assert_array_equal(saved['F'], stored_F)  # nothing written
+                window.force_normalized.setChecked(False)
+                self.assertIn('[N]', window.plot_labels['fft_force'].text())
+                window.axis_y['fft_force'].setCurrentText('Linear')
+                np.testing.assert_allclose(fft.values, newtons)
                 # PSD of the acceleration: log y with linear frequency.
                 psd = window.plots['fft_acceleration']
                 window.axis_y['fft_acceleration'].setCurrentText('Log')

@@ -246,6 +246,12 @@ Cada gráfico espectral tem seus próprios seletores de escala no cabeçalho
   desenhados. Um eixo de frequência log começa no primeiro bin acima de 0 Hz.
 - As marcas dos eixos lineares usam valores redondos (passos de 1, 2, 2,5 ou 5 × 10ⁿ), e a
   fase usa ±90° e ±180°. As escalas log usam marcas 1-2-5 por década.
+- **FFT da força normalizada:** a caixa **Normalizada (%)** no cabeçalho da FFT da força exibe
+  a amplitude em porcentagem do maior valor na faixa mostrada (100% = máximo; com passa-banda,
+  a faixa vai até o corte superior). Funciona com y Linear ou Log (marcas em 1%, 10%, 100%)
+  e serve para ler onde o espectro do martelo cai, por exemplo a 10% do máximo (−20 dB).
+  É apenas visualização: a FFT salva, as FRFs, a coerência e os arquivos continuam com a
+  força em N.
 - A aba **Coerências** do pós-processamento e o assistente mantêm suas caixas de
   frequência em escala logarítmica.
 

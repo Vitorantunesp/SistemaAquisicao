@@ -13,11 +13,13 @@ def axis_combo(options, tip):
     return combo
 
 
-def plot_header(label, y=None, x=None):
-    """Title on the left, then 'y:' and 'x:' selectors (either may be None)."""
+def plot_header(label, y=None, x=None, extra=None):
+    """Title on the left, then an optional extra widget and the 'y:' and 'x:' selectors."""
     row = QHBoxLayout()
     row.setContentsMargins(0, 0, 0, 0)
     row.addWidget(label, 1)
+    if extra is not None:
+        row.addWidget(extra)
     for name, combo in (('y:', y), ('x:', x)):
         if combo is not None:
             row.addWidget(QLabel(name))

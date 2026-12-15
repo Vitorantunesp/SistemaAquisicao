@@ -39,6 +39,14 @@ from ads1800_app.ui.modal_review import (build_history_actions, configure_proces
 OVERLAY_COLORS = {'H2': '#ea580c', 'Hv': '#0891b2'}  # H1 is the canvas green
 
 
+def normalized_percent(freq, amplitude, maximum_frequency=None):
+    """Display-only copy of a spectrum as % of its largest value in the shown band."""
+    amplitude = np.asarray(amplitude, float)
+    shown = np.isfinite(amplitude) if maximum_frequency is None else np.isfinite(amplitude) & (np.asarray(freq) <= maximum_frequency)
+    peak = float(np.max(amplitude[shown])) if np.any(shown) else 0.
+    return amplitude/peak*100 if peak > 0 else np.full_like(amplitude, np.nan)
+
+
 # Acquisition values edited in the form and determined by the assistant.
 SETUP_FORM_KEYS = ('sample_rate', 'duration', 'pretrigger', 'threshold', 'polarity', 'force_window',
                    'response_window', 'force_width', 'exponential_end', 'bandpass_enabled', 'low_cut',
@@ -270,16 +278,21 @@ class ModalApp(QMainWindow):
         for combo in self.axis_y.values():
             combo.currentIndexChanged.connect(self.change_frf_view)
         self.magnitude_scale = self.axis_y['frf']
+        self.force_normalized = QCheckBox('Normalizada (%)')
+        self.force_normalized.setToolTip('Exibe a FFT da força em % do maior valor na faixa mostrada (100% = máximo). '
+                                         'Apenas visualização: cálculos, FRFs e arquivos usam a força em N.')
+        self.force_normalized.toggled.connect(self.change_frf_view)
         for index, (key, label) in enumerate([
             ('force', 'Força [N] × tempo [s]'), ('frf', 'FRF H1 — módulo [(m/s²)/N] × Hz'),
             ('acceleration', 'Aceleração [m/s²] × tempo [s]'), ('phase', 'FRF H1 — fase [graus] × Hz'),
-            ('fft_force', 'FFT da força janelada — amplitude [N] × Hz'), ('coherence', 'Coerência (≥2 batidas aceitas) × Hz'),
+            ('fft_force', 'FFT da força [N]'), ('coherence', 'Coerência (≥2 batidas aceitas) × Hz'),
             ('fft_acceleration', 'PSD da aceleração — [(m/s²)²/Hz] × Hz')]):
             panel = QWidget()
             box = QVBoxLayout(panel)
             box.setContentsMargins(0, 0, 0, 0)
             self.plot_labels[key] = QLabel(label)
-            box.addLayout(plot_header(self.plot_labels[key], self.axis_y.get(key), self.axis_x.get(key)))
+            box.addLayout(plot_header(self.plot_labels[key], self.axis_y.get(key), self.axis_x.get(key),
+                                      self.force_normalized if key == 'fft_force' else None))
             canvas = ChannelCanvas('#2563eb' if index % 2 == 0 else '#16a34a')
             canvas.x_label = 'Tempo [s]' if key in ('force', 'acceleration') else 'Frequência [Hz]'
             canvas.setMinimumSize(260, 140)
@@ -766,7 +779,12 @@ class ModalApp(QMainWindow):
                 amplitude[1:-1 if c.n % 2 == 0 else None] *= 2
                 if key == 'fft_acceleration':
                     amplitude = acceleration_psd(c, spectrum)
+                elif self.force_normalized.isChecked():
+                    amplitude = normalized_percent(freq, amplitude, c.high_cut if c.bandpass_enabled else None)
                 self.plot(key, freq, amplitude)
+            self.plot_labels['fft_force'].setText(
+                'FFT da força [%]' if self.force_normalized.isChecked()
+                else 'FFT da força [N]')
         contact = record.get('contact')
         contact_text = (f" | contato {contact['contact_ms']:.3g} ms ({contact['start_s']*1000:+.2f} a {contact['end_s']*1000:+.2f} ms)"
                         if contact else '')
