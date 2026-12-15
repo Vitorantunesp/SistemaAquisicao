@@ -54,7 +54,8 @@ alterar o ensaio, ou aplicar o novo tratamento ao ensaio.
 
 A FRF pode ser vista como **H1**, **H2**, **Hv** = √(H1·H2) ou sobrepostas no Monitor de
 impactos. No pós-processamento, você escolhe qual delas entra no ajuste modal. Os arquivos
-`frf_ponto_*.csv` trazem as três.
+`frf_ponto_*.csv` trazem as três. A magnitude da FRF pode ser exibida em escala linear,
+em dB ou em escala log, e a frequência em escala log.
 
 A interface de monitoramento da ponte foi incorporada de `MonitorPonte.zip`.
 Abra **iniciar_ponte.bat** (ou execute `monitorar_ponte.py` no PyCharm) para

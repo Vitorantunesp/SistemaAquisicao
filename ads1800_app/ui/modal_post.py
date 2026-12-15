@@ -15,7 +15,7 @@ from ads1800_app.modal_ema import identify_ema, reconstruct_ema
 from ads1800_app.ui.stabilization import StabilizationCanvas
 from ads1800_app.ui.modal_coherence_view import CoherencePage
 from ads1800_app.ui.plots import ChannelCanvas, envelope_indices
-from ads1800_app.ui.frf_view import FRF_VIEWS, frf_components
+from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, shows_magnitude
 from ads1800_app.frf_phase import PHASE_COHERENCE_MIN, reliable_bins
 
 
@@ -32,25 +32,9 @@ class Comparison(ChannelCanvas):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.plot_rect()
-        left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
         p.setClipRect(rect)
-        p.setPen(QPen(QColor('#e87916'), 1.5, Qt.PenStyle.DashLine))
-        x0, x1 = self.x_range
-        y0, y1 = self.y_range
-        points = QPolygonF()
-        previous = None
-        for i in envelope_indices(self.model, max(1, int(right-left))):
-            if not np.isfinite(self.model[i]) or (self.wrap_period and previous is not None
-                                                  and abs(self.model[i]-previous) > self.wrap_period/2):
-                p.drawPolyline(points)
-                points = QPolygonF()
-                previous = None
-                if not np.isfinite(self.model[i]):
-                    continue
-            previous = self.model[i]
-            points.append(QPointF(left+(self.times[i]-x0)/(x1-x0)*(right-left),
-                                  bottom-(self.model[i]-y0)/(y1-y0)*(bottom-top)))
-        p.drawPolyline(points)
+        # Same x/y mapping as the measured curve (log frequency included).
+        self.paint_curve(p, rect, np.asarray(self.model, float), '#e87916', Qt.PenStyle.DashLine, 1.5)
         self.paint_frequency_markers(p)
 
 
@@ -258,7 +242,18 @@ class PostPanel(QWidget):
         self.frf_view = QComboBox()
         self.frf_view.addItems(FRF_VIEWS)
         self.frf_view.currentIndexChanged.connect(self.show_comparison)
-        right_box.addWidget(self.frf_view)
+        view_row = QHBoxLayout()
+        view_row.addWidget(self.frf_view, 1)
+        view_row.addWidget(QLabel('Magnitude:'))
+        self.magnitude_scale = QComboBox()
+        self.magnitude_scale.addItems(MAGNITUDE_SCALES)
+        self.magnitude_scale.setToolTip('Linear, dB (20·log10, ref. 1 (m/s²)/N) ou eixo logarítmico em décadas.')
+        self.magnitude_scale.currentIndexChanged.connect(self.show_comparison)
+        view_row.addWidget(self.magnitude_scale)
+        self.log_frequency = QCheckBox('Frequência em log')
+        self.log_frequency.toggled.connect(self.show_comparison)
+        view_row.addWidget(self.log_frequency)
+        right_box.addLayout(view_row)
         self.comparison = Comparison()
         self.comparison_secondary = Comparison()
         self.comparison_labels = [QLabel('Magnitude [(m/s²)/N]'), QLabel('Fase [graus]')]
@@ -598,19 +593,22 @@ class PostPanel(QWidget):
         mask = (r['frequency'] >= r['settings']['fmin']) & (r['frequency'] <= maximum)
         x = r['frequency'][mask]
         view = self.frf_view.currentIndex()
+        scale = self.magnitude_scale.currentText()
         measured_h = r['measured'][i, mask]
         coherence = r.get('coherence')
         keep = reliable_bins(measured_h, None if coherence is None else coherence[i, mask],
                              r['settings'].get('min_coherence', PHASE_COHERENCE_MIN))
-        measured = frf_components(measured_h, view, keep)
+        measured = frf_components(measured_h, view, keep, magnitude=scale)
         # The fit is continuous: unwrap it everywhere, then align it to the measured curve.
-        fitted = frf_components(r['fitted'][i, mask], view, reference=measured[1][0])
+        fitted = frf_components(r['fitted'][i, mask], view, reference=measured[1][0], magnitude=scale)
+        self.comparison.y_log_labels = scale == 'Log' and shows_magnitude(view)
         for canvas, title, (y, label, fixed), (fit, _, _) in zip(
                 (self.comparison, self.comparison_secondary), self.comparison_labels, measured, fitted):
             title.setText(label)
             canvas.wrap_period = 360 if fixed == (-180, 180) else None
             canvas.times, canvas.values, canvas.model = x, y, fit
             canvas.x_range = (r['settings']['fmin'], maximum)
+            canvas.log_x = self.log_frequency.isChecked()
             valid = np.r_[y[np.isfinite(y)], fit[np.isfinite(fit)]]
             low, high = (float(valid.min()), float(valid.max())) if len(valid) else (0, 1)
             margin = max((high-low)*.08, abs(high)*.01, 1e-12)

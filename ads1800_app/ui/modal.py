@@ -25,7 +25,7 @@ from ads1800_app.modal import (ModalConfig, ImpactCapture, ModalSession, ensembl
 from ads1800_app.monitor_signal import StreamingBandpass
 from ads1800_app.ui.plots import ChannelCanvas, DisplayBuffer
 from ads1800_app.ui.modal_post import PostPanel
-from ads1800_app.ui.frf_view import FRF_VIEWS, frf_components
+from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, shows_magnitude
 from ads1800_app.ui.modal_sensors import SensorTable
 from ads1800_app.ui.modal_setup import ModalSetupDialog
 from ads1800_app.ui.modal_navigation import ModalNavigation
@@ -200,24 +200,38 @@ class ModalApp(QMainWindow):
         self.automatic.toggled.connect(self.automatic_toggled)
         layout.addWidget(self.automatic)
         self.status = QLabel('Inicie um ensaio na configuração.')
-        frf_row = QHBoxLayout()
-        frf_row.addWidget(QLabel('Visualização da FRF:'))
+        view_row = QHBoxLayout()
+        view_row.addWidget(QLabel('Visualização da FRF:'))
         self.frf_view = QComboBox()
         self.frf_view.addItems(FRF_VIEWS)
-        frf_row.addWidget(self.frf_view)
-        frf_row.addWidget(QLabel('Estimador:'))
+        view_row.addWidget(self.frf_view)
+        view_row.addWidget(QLabel('Estimador:'))
         self.estimator = QComboBox()
         self.estimator.addItems(['H1', 'H2', 'Hv', 'H1 e H2', 'H1, H2 e Hv'])
         self.estimator.setToolTip('H1 = Sfa/Sff (padrão em impacto; menos sensível a ruído na resposta). '
                                   'H2 = Saa/Saf (menos sensível a ruído na força). Hv = √(H1·H2) (ruído nos dois canais). '
                                   'H1/H2 = coerência: onde as curvas se afastam, a coerência é baixa.')
         self.estimator.currentIndexChanged.connect(self.change_frf_view)
-        frf_row.addWidget(self.estimator)
-        frf_row.addWidget(QLabel('Acelerômetro:'))
+        view_row.addWidget(self.estimator)
+        view_row.addWidget(QLabel('Magnitude:'))
+        self.magnitude_scale = QComboBox()
+        self.magnitude_scale.addItems(MAGNITUDE_SCALES)
+        self.magnitude_scale.setToolTip('Escala do módulo da FRF: linear, dB (20·log10, ref. 1 (m/s²)/N) '
+                                        'ou eixo logarítmico em décadas. Partes real e imaginária ficam lineares.')
+        self.magnitude_scale.currentIndexChanged.connect(self.change_frf_view)
+        view_row.addWidget(self.magnitude_scale)
+        self.log_frequency = QCheckBox('Frequência em log')
+        self.log_frequency.setToolTip('Eixo de frequência logarítmico em todos os gráficos espectrais do Monitor.')
+        self.log_frequency.toggled.connect(self.change_frf_view)
+        view_row.addWidget(self.log_frequency)
+        view_row.addWidget(QLabel('Acelerômetro:'))
         self.sensor = QComboBox()
         self.sensor.addItem('A1')
         self.sensor.currentIndexChanged.connect(self.sensor_changed)
-        frf_row.addWidget(self.sensor)
+        view_row.addWidget(self.sensor)
+        view_row.addStretch()
+        layout.addLayout(view_row)
+        frf_row = QHBoxLayout()
         frf_row.addStretch()
         self.trigger_button = self.button('Configurar trigger…', self.configure_trigger, frf_row)
         self.processing_button = self.button('Tratamento dos sinais…', lambda: configure_processing(self), frf_row)
@@ -287,9 +301,16 @@ class ModalApp(QMainWindow):
         return f'FRF {name} — {label} × Hz'
 
     def change_frf_view(self, *_):
-        for key, (_, label, _) in zip(('frf', 'phase'), frf_components(np.array([], complex), self.frf_view.currentIndex())):
+        for key, (_, label, _) in zip(('frf', 'phase'), frf_components(np.array([], complex), self.frf_view.currentIndex(),
+                                                                   magnitude=self.magnitude_scale.currentText())):
             self.plot_labels[key].setText(self.frf_title(label))
         self.results()
+        if self.session and self.session.records and not (self.capture and self.capture.armed):
+            record = self.pending if self.pending is not None else self.session.records[max(0, self.history.currentRow())]
+            try:
+                self.show_hit(record)  # FFT/PSD follow the frequency axis
+            except OSError:
+                pass
 
     def error(self, exc):
         self.status.setText(str(exc))
@@ -702,6 +723,10 @@ class ModalApp(QMainWindow):
             canvas.x_range = (0, maximum)
         elif len(x) > 1:
             canvas.x_range = (float(x[0]), float(x[-1]))
+        canvas.log_x = bool(spectral and self.log_frequency.isChecked())
+        if canvas.log_x and np.any(x > 0):
+            # A log axis starts at the first nonzero bin (0 Hz has no position on it).
+            canvas.x_range = (float(x[x > 0].min()), canvas.x_range[1])
         canvas.times, canvas.values = x, y
         canvas.overlays = overlay
         valid = np.asarray(y)[np.isfinite(y)]
@@ -756,14 +781,16 @@ class ModalApp(QMainWindow):
         main = choice if choice in ('H2', 'Hv') else 'H1'
         f, h, coh = ensemble(self.session.config, hits, main)
         view = self.frf_view.currentIndex()
+        scale = self.magnitude_scale.currentText()
+        self.plots['frf'].y_log_labels = scale == 'Log' and shows_magnitude(view)
         keep = reliable_phase_bins(self.session.config, hits, h, coh)
-        components = frf_components(h, view, keep)
+        components = frf_components(h, view, keep, magnitude=scale)
         extra = [[], []]
         names = {'H1 e H2': ['H2'], 'H1, H2 e Hv': ['H2', 'Hv']}.get(choice, [])
         for name in names:
             other = ensemble(self.session.config, hits, name)[1]
             reference = components[1][0] if view == 3 else None
-            for slot, (values, _, _) in zip(extra, frf_components(other, view, keep, reference)):
+            for slot, (values, _, _) in zip(extra, frf_components(other, view, keep, reference, magnitude=scale)):
                 slot.append((values, OVERLAY_COLORS[name]))
         for key, (values, label, fixed), overlay in zip(('frf', 'phase'), components, extra):
             self.plot_labels[key].setText(self.frf_title(label))

@@ -59,6 +59,41 @@ def envelope_indices(values, width):
     return indices[indices < size]
 
 
+def nice_ticks(low, high, count=5):
+    """Round tick values (1, 2, 2.5 or 5 × 10^k steps) inside [low, high].
+
+    Picks the round step whose number of ticks is closest to ``count``
+    without exceeding ``count`` + 1.
+    """
+    if not (np.isfinite(low) and np.isfinite(high)) or high <= low:
+        return [low]
+    power = math.floor(math.log10((high-low)/max(1, count-1)))
+    best = None
+    for exponent in (power-1, power, power+1):
+        for mantissa in (1, 2, 2.5, 5):
+            step = mantissa*10**exponent
+            first = math.ceil(low/step-1e-9)
+            last = math.floor(high/step+1e-9)
+            n = last-first+1
+            if 2 <= n <= count+1 and (best is None or abs(n-count) < abs(best[0]-count)):
+                best = (n, step, first)
+    if best is None:
+        return [low, high]
+    n, step, first = best
+    return [0. if abs(i) < 1e-12 else round(i*step, 12) for i in range(first, first+n)]
+
+
+def log_ticks(low, high, max_count):
+    """Positions (log10 values) of 1-2-5 per decade between low and high, thinned to fit."""
+    ticks = [math.log10(m)+e for e in range(math.floor(low), math.ceil(high)+1) for m in (1, 2, 5)
+             if low-1e-9 <= math.log10(m)+e <= high+1e-9]
+    if len(ticks) > max_count:
+        ticks = [t for t in ticks if abs(t-round(t)) < 1e-9]
+        while len(ticks) > max_count:
+            ticks = ticks[::2]
+    return ticks
+
+
 class ChannelCanvas(QWidget):
     def __init__(self, color, parent=None):
         super().__init__(parent)
@@ -73,6 +108,7 @@ class ChannelCanvas(QWidget):
         self.wrap_period = None  # e.g. 360 for principal phase in degrees
         self.log_x = False  # logarithmic horizontal axis (positive x only)
         self.overlays = []  # extra curves on the same x: [(values, color)], drawn beneath the main one
+        self.y_log_labels = False  # values are log10: ticks per decade, labels and readout as 10**value
         self.empty_message = 'Aguardando amostras...'
         self.setMouseTracking(True)
 
@@ -115,8 +151,20 @@ class ChannelCanvas(QWidget):
                 ticks = [v for v in ticks if f'{v:g}'.lstrip('0.').startswith('1')] or ticks[:1]
             return ticks
         label_width = max(self.fontMetrics().horizontalAdvance(f'{v:.6g}') for v in np.linspace(x0, x1, 5))+16
-        intervals = max(1, min(4, int(rect.width()/label_width)))
-        return [x0+(x1-x0)*i/intervals for i in range(intervals+1)]
+        intervals = max(1, min(6, int(rect.width()/label_width)))
+        return nice_ticks(x0, x1, intervals+1)
+
+    def y_ticks(self, rect):
+        y0, y1 = self.y_range
+        count = max(2, min(6, int(rect.height()/(self.fontMetrics().height()+10))))
+        if self.y_log_labels:
+            return log_ticks(y0, y1, count) or nice_ticks(y0, y1, count)
+        if self.wrap_period == 360 and (y0, y1) == (-180, 180):
+            return [-180, -90, 0, 90, 180]
+        return nice_ticks(y0, y1, count)
+
+    def y_text(self, value):
+        return f'{10**value:.3g}' if self.y_log_labels else f'{value:.4g}'
 
     def mouseMoveEvent(self, event):
         rect = self.plot_rect()
@@ -125,7 +173,8 @@ class ChannelCanvas(QWidget):
             index = int(np.argmin(abs(self.times-x)))
             unit = 'Hz' if self.x_label == 'Frequência [Hz]' else 's'
             QToolTip.showText(event.globalPosition().toPoint(),
-                             f'{self.times[index]:.6g} {unit}\nValor: {self.values[index]:.6g}', self)
+                             f'{self.times[index]:.6g} {unit}\nValor: '
+                             f'{(10**self.values[index] if self.y_log_labels else self.values[index]):.6g}', self)
         else:
             QToolTip.hideText()
         super().mouseMoveEvent(event)
@@ -165,13 +214,12 @@ class ChannelCanvas(QWidget):
         text_height = self.fontMetrics().height()+4
         x0, x1 = self.x_range
         y0, y1 = self.y_range
-        for i in range(5):
-            fraction = i / 4
-            y = top + rect.height() * fraction
+        for value in (self.y_ticks(rect) if y1 > y0 else []):
+            y = bottom - (value - y0) / (y1 - y0) * rect.height()
             painter.setPen(QColor('#e2e8f0'))
             painter.drawLine(QPointF(left, y), QPointF(right, y))
             painter.setPen(QColor('#475569'))
-            painter.drawText(QRectF(0, y - 9, left - 8, 18), Qt.AlignmentFlag.AlignRight, f'{y1 - (y1 - y0) * fraction:.4g}')
+            painter.drawText(QRectF(0, y - 9, left - 8, 18), Qt.AlignmentFlag.AlignRight, self.y_text(value))
         # Reserve space from actual font metrics; endpoint labels stay inside the widget.
         logarithmic = self._log_active()
         ticks = self.x_ticks(rect)
@@ -200,11 +248,11 @@ class ChannelCanvas(QWidget):
         self.paint_curve(painter, rect, self.values, self.color)
         self.paint_frequency_markers(painter)
 
-    def paint_curve(self, painter, rect, values, color):
+    def paint_curve(self, painter, rect, values, color, style=Qt.PenStyle.SolidLine, width=1.4):
         logarithmic = self._log_active()
         y0, y1 = self.y_range
         bottom = rect.bottom()
-        painter.setPen(QPen(QColor(color), 1.4))
+        painter.setPen(QPen(QColor(color), width, style))
         points = QPolygonF()
         previous = None
         for i in envelope_indices(values, max(1, int(rect.width()))):

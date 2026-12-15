@@ -226,6 +226,25 @@ em antirressonâncias e em faixas em que a resposta é só ruído, onde a H2 cre
   não muda. A escolha fica registrada em `treatment.estimator` no resultado e no relatório.
   Com H2, os alertas lembram de comparar com a H1.
 
+### Escalas dos gráficos de FRF
+
+No Monitor de impactos e na comparação FRF medida × ajustada do pós-processamento:
+
+- **Magnitude:** **Linear** em (m/s²)/N; **dB**, como 20·log₁₀(|H| / 1 (m/s²)/N), em que
+  0 dB = 1 (m/s²)/N e cada 20 dB é um fator 10; ou **Log**, com eixo em décadas
+  (0,01, 0,1, 1, 10…) e valores ainda em (m/s²)/N. Escalas dB e Log mostram ressonâncias e
+  antirressonâncias com o mesmo destaque. Valores nulos não têm posição nessas escalas e
+  não são desenhados. Partes real e imaginária têm sinal e continuam lineares. A escala
+  vale também para as curvas sobrepostas (H2, Hv) e para a FRF ajustada.
+- **Frequência em log:** eixo em décadas com marcas 1-2-5. No Monitor vale para todos os
+  gráficos espectrais (FFT, PSD, FRF, fase e coerência). O eixo começa no primeiro bin
+  acima de 0 Hz, que não tem posição em escala log.
+- **Marcas dos eixos:** valores redondos (passos de 1, 2, 2,5 ou 5 × 10ⁿ) dentro da faixa
+  exibida; a fase usa ±90° e ±180°. Os limites da faixa continuam definidos pelos dados,
+  com uma folga.
+
+As escalas mudam apenas a exibição: valores calculados, arquivos e ajuste não são alterados.
+
 ## Arquivos
 
 - `session.json`: geometria, configuração congelada, canais, fatores, pontos,
