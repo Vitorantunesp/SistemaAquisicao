@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 from PyQt6.QtWidgets import QApplication
 
-from ads1800_app.ui.frf_view import frf_components, magnitude_values
+from ads1800_app.ui.frf_view import frf_components, log10_positive, magnitude_values
 from ads1800_app.ui.plots import ChannelCanvas, log_ticks, nice_ticks
 
 
@@ -40,9 +40,10 @@ class TickTests(unittest.TestCase):
         np.testing.assert_allclose(db[:3], [20, 0, -20])
         self.assertTrue(np.isnan(db[3]) and np.isnan(db[4]))
         self.assertIn('dB ref. 1 (m/s²)/N', label)
-        logged, label = magnitude_values(h, 'Log')
-        np.testing.assert_allclose(logged[:3], [1, 0, -1])
-        self.assertIn('log', label)
+        with self.assertRaises(ValueError):
+            magnitude_values(h, 'Log')  # log magnitude was replaced by dB
+        np.testing.assert_allclose(log10_positive([100, 1, 0, -1])[:2], [2, 0])
+        self.assertTrue(np.isnan(log10_positive([0, -1])).all())
         # Real/imaginary views stay linear and signed.
         real = frf_components(np.array([-2+1j]), 2, magnitude='dB')
         self.assertEqual(real[0][0][0], -2)
@@ -84,25 +85,44 @@ class ScaleUiTests(unittest.TestCase):
                     window.open_session()
                 h = ensemble(window.session.config, window.session.hits('P1'))[1]
                 frf = window.plots['frf']
-                window.magnitude_scale.setCurrentText('dB')
+                self.assertEqual([window.axis_y['frf'].itemText(i) for i in range(window.axis_y['frf'].count())], ['Linear', 'dB'])
+                self.assertEqual(set(window.axis_x), {'frf', 'phase', 'fft_force', 'coherence', 'fft_acceleration'})
+                self.assertEqual(set(window.axis_y), {'frf', 'fft_force', 'fft_acceleration'})
+                window.axis_y['frf'].setCurrentText('dB')
                 self.assertIn('dB', window.plot_labels['frf'].text())
                 self.assertFalse(frf.y_log_labels)
                 with np.errstate(divide='ignore'):
                     np.testing.assert_allclose(frf.values, 20*np.log10(abs(h)), equal_nan=True)
-                window.magnitude_scale.setCurrentText('Log')
-                self.assertTrue(frf.y_log_labels)
-                window.frf_view.setCurrentIndex(1)  # real part: no log labels
-                self.assertFalse(frf.y_log_labels)
-                window.frf_view.setCurrentIndex(0)
                 window.estimator.setCurrentText('H1 e H2')
                 self.assertEqual(len(frf.overlays), 1)
-                self.assertLess(np.nanmax(frf.overlays[0][0]), 10)  # overlay converted to log10 too
-                window.log_frequency.setChecked(True)
-                for key in ('frf', 'phase', 'coherence', 'fft_force', 'fft_acceleration'):
-                    self.assertTrue(window.plots[key].log_x, key)
-                    self.assertGreater(window.plots[key].x_range[0], 0, key)
+                self.assertLess(np.nanmax(frf.overlays[0][0]), 100)  # overlay in dB too
+                window.frf_view.setCurrentIndex(1)  # real part: dB does not apply
+                self.assertFalse(window.axis_y['frf'].isEnabled())
+                window.frf_view.setCurrentIndex(0)
+                self.assertTrue(window.axis_y['frf'].isEnabled())
+                # Frequency axes are independent.
+                window.axis_x['frf'].setCurrentText('Log')
+                self.assertTrue(frf.log_x)
+                self.assertGreater(frf.x_range[0], 0)
+                self.assertFalse(window.plots['phase'].log_x)
+                window.axis_x['coherence'].setCurrentText('Log')
+                self.assertTrue(window.plots['coherence'].log_x)
+                # FFT of the force: log × log.
+                fft = window.plots['fft_force']
+                linear = np.array(fft.values)
+                window.axis_y['fft_force'].setCurrentText('Log')
+                window.axis_x['fft_force'].setCurrentText('Log')
+                self.assertTrue(fft.y_log_labels and fft.log_x)
+                np.testing.assert_allclose(fft.values, log10_positive(linear), equal_nan=True)
+                # PSD of the acceleration: log y with linear frequency.
+                psd = window.plots['fft_acceleration']
+                window.axis_y['fft_acceleration'].setCurrentText('Log')
+                self.assertTrue(psd.y_log_labels)
+                self.assertFalse(psd.log_x)
+                self.assertEqual(psd.x_range[0], 0)
                 self.assertFalse(window.plots['force'].log_x)
-                frf.grab()
+                for key in ('frf', 'fft_force', 'fft_acceleration'):
+                    window.plots[key].grab()
                 post = window.post
                 post.fields['fmin'].setValue(20)
                 post.fields['fmax'].setValue(115)
@@ -113,15 +133,18 @@ class ScaleUiTests(unittest.TestCase):
                     self.app.processEvents()
                     time.sleep(.01)
                 self.assertFalse(errors, errors)
-                post.magnitude_scale.setCurrentText('Log')
-                post.log_frequency.setChecked(True)
-                self.assertTrue(post.comparison.y_log_labels)
-                self.assertTrue(post.comparison.log_x and post.comparison_secondary.log_x)
-                self.assertLess(np.nanmax(post.comparison.model), 10)
-                post.comparison.grab()
+                self.assertEqual(post.magnitude_scale.count(), 2)
                 post.magnitude_scale.setCurrentText('dB')
-                self.assertFalse(post.comparison.y_log_labels)
                 self.assertIn('dB', post.comparison_labels[0].text())
+                self.assertFalse(post.comparison.y_log_labels)
+                post.comparison_x[0].setCurrentText('Log')
+                self.assertTrue(post.comparison.log_x)
+                self.assertFalse(post.comparison_secondary.log_x)
+                post.comparison_x[1].setCurrentText('Log')
+                self.assertTrue(post.comparison_secondary.log_x)
+                post.comparison.grab()
+                post.frf_view.setCurrentIndex(2)
+                self.assertFalse(post.magnitude_scale.isEnabled())
             finally:
                 window.close()
 

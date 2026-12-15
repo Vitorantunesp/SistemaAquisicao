@@ -226,22 +226,28 @@ em antirressonâncias e em faixas em que a resposta é só ruído, onde a H2 cre
   não muda. A escolha fica registrada em `treatment.estimator` no resultado e no relatório.
   Com H2, os alertas lembram de comparar com a H1.
 
-### Escalas dos gráficos de FRF
+### Escalas dos gráficos
 
-No Monitor de impactos e na comparação FRF medida × ajustada do pós-processamento:
+Cada gráfico espectral tem seus próprios seletores de escala no cabeçalho
+(`y:` e `x:`), independentes entre si:
 
-- **Magnitude:** **Linear** em (m/s²)/N; **dB**, como 20·log₁₀(|H| / 1 (m/s²)/N), em que
-  0 dB = 1 (m/s²)/N e cada 20 dB é um fator 10; ou **Log**, com eixo em décadas
-  (0,01, 0,1, 1, 10…) e valores ainda em (m/s²)/N. Escalas dB e Log mostram ressonâncias e
-  antirressonâncias com o mesmo destaque. Valores nulos não têm posição nessas escalas e
-  não são desenhados. Partes real e imaginária têm sinal e continuam lineares. A escala
-  vale também para as curvas sobrepostas (H2, Hv) e para a FRF ajustada.
-- **Frequência em log:** eixo em décadas com marcas 1-2-5. No Monitor vale para todos os
-  gráficos espectrais (FFT, PSD, FRF, fase e coerência). O eixo começa no primeiro bin
-  acima de 0 Hz, que não tem posição em escala log.
-- **Marcas dos eixos:** valores redondos (passos de 1, 2, 2,5 ou 5 × 10ⁿ) dentro da faixa
-  exibida; a fase usa ±90° e ±180°. Os limites da faixa continuam definidos pelos dados,
-  com uma folga.
+| Gráfico | Eixo y | Eixo x (frequência) |
+|---|---|---|
+| FFT da força janelada (Monitor) | Linear ou Log (décadas); Log + Log = log × log | Linear ou Log |
+| PSD da aceleração (Monitor) | Linear ou Log (décadas) | Linear ou Log |
+| FRF — magnitude (Monitor e comparação do pós-processamento) | Linear, em (m/s²)/N, ou dB = 20·log₁₀(\|H\| / 1 (m/s²)/N) | Linear ou Log |
+| FRF — fase ou partes real/imaginária, coerência | linear | Linear ou Log |
+
+- Em dB, 0 dB = 1 (m/s²)/N e cada 20 dB é um fator 10. Ressonâncias e antirressonâncias
+  aparecem com o mesmo destaque. A escala vale também para as curvas sobrepostas (H2, Hv)
+  e para a FRF ajustada. Partes real e imaginária têm sinal: o seletor dB fica desativado
+  nessas visualizações.
+- Em escalas log (y de FFT/PSD e eixo x), valores nulos não têm posição e não são
+  desenhados. Um eixo de frequência log começa no primeiro bin acima de 0 Hz.
+- As marcas dos eixos lineares usam valores redondos (passos de 1, 2, 2,5 ou 5 × 10ⁿ), e a
+  fase usa ±90° e ±180°. As escalas log usam marcas 1-2-5 por década.
+- A aba **Coerências** do pós-processamento e o assistente mantêm suas caixas de
+  frequência em escala logarítmica.
 
 As escalas mudam apenas a exibição: valores calculados, arquivos e ajuste não são alterados.
 

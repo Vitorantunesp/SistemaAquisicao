@@ -16,6 +16,7 @@ from ads1800_app.ui.stabilization import StabilizationCanvas
 from ads1800_app.ui.modal_coherence_view import CoherencePage
 from ads1800_app.ui.plots import ChannelCanvas, envelope_indices
 from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, shows_magnitude
+from ads1800_app.ui.axis_controls import axis_combo, frequency_combo, plot_header
 from ads1800_app.frf_phase import PHASE_COHERENCE_MIN, reliable_bins
 
 
@@ -242,25 +243,18 @@ class PostPanel(QWidget):
         self.frf_view = QComboBox()
         self.frf_view.addItems(FRF_VIEWS)
         self.frf_view.currentIndexChanged.connect(self.show_comparison)
-        view_row = QHBoxLayout()
-        view_row.addWidget(self.frf_view, 1)
-        view_row.addWidget(QLabel('Magnitude:'))
-        self.magnitude_scale = QComboBox()
-        self.magnitude_scale.addItems(MAGNITUDE_SCALES)
-        self.magnitude_scale.setToolTip('Linear, dB (20·log10, ref. 1 (m/s²)/N) ou eixo logarítmico em décadas.')
+        right_box.addWidget(self.frf_view)
+        self.magnitude_scale = axis_combo(MAGNITUDE_SCALES, 'Módulo da FRF: linear ou dB (20·log10, ref. 1 (m/s²)/N).')
         self.magnitude_scale.currentIndexChanged.connect(self.show_comparison)
-        view_row.addWidget(self.magnitude_scale)
-        self.log_frequency = QCheckBox('Frequência em log')
-        self.log_frequency.toggled.connect(self.show_comparison)
-        view_row.addWidget(self.log_frequency)
-        right_box.addLayout(view_row)
+        self.comparison_x = [frequency_combo(self.show_comparison), frequency_combo(self.show_comparison)]
         self.comparison = Comparison()
         self.comparison_secondary = Comparison()
         self.comparison_labels = [QLabel('Magnitude [(m/s²)/N]'), QLabel('Fase [graus]')]
         comparison_charts = QHBoxLayout()
-        for label, canvas in zip(self.comparison_labels, (self.comparison, self.comparison_secondary)):
+        for label, canvas, y, x in zip(self.comparison_labels, (self.comparison, self.comparison_secondary),
+                                       (self.magnitude_scale, None), self.comparison_x):
             column = QVBoxLayout()
-            column.addWidget(label)
+            column.addLayout(plot_header(label, y, x))
             column.addWidget(canvas)
             comparison_charts.addLayout(column)
         right_box.addLayout(comparison_charts)
@@ -601,14 +595,14 @@ class PostPanel(QWidget):
         measured = frf_components(measured_h, view, keep, magnitude=scale)
         # The fit is continuous: unwrap it everywhere, then align it to the measured curve.
         fitted = frf_components(r['fitted'][i, mask], view, reference=measured[1][0], magnitude=scale)
-        self.comparison.y_log_labels = scale == 'Log' and shows_magnitude(view)
-        for canvas, title, (y, label, fixed), (fit, _, _) in zip(
-                (self.comparison, self.comparison_secondary), self.comparison_labels, measured, fitted):
+        self.magnitude_scale.setEnabled(shows_magnitude(view))
+        for canvas, title, (y, label, fixed), (fit, _, _), x_scale in zip(
+                (self.comparison, self.comparison_secondary), self.comparison_labels, measured, fitted, self.comparison_x):
             title.setText(label)
             canvas.wrap_period = 360 if fixed == (-180, 180) else None
             canvas.times, canvas.values, canvas.model = x, y, fit
             canvas.x_range = (r['settings']['fmin'], maximum)
-            canvas.log_x = self.log_frequency.isChecked()
+            canvas.log_x = x_scale.currentText() == 'Log'
             valid = np.r_[y[np.isfinite(y)], fit[np.isfinite(fit)]]
             low, high = (float(valid.min()), float(valid.max())) if len(valid) else (0, 1)
             margin = max((high-low)*.08, abs(high)*.01, 1e-12)

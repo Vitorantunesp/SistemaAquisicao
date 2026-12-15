@@ -25,7 +25,8 @@ from ads1800_app.modal import (ModalConfig, ImpactCapture, ModalSession, ensembl
 from ads1800_app.monitor_signal import StreamingBandpass
 from ads1800_app.ui.plots import ChannelCanvas, DisplayBuffer
 from ads1800_app.ui.modal_post import PostPanel
-from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, shows_magnitude
+from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, log10_positive
+from ads1800_app.ui.axis_controls import Y_LOG_SCALES, axis_combo, frequency_combo, plot_header
 from ads1800_app.ui.modal_sensors import SensorTable
 from ads1800_app.ui.modal_setup import ModalSetupDialog
 from ads1800_app.ui.modal_navigation import ModalNavigation
@@ -213,17 +214,6 @@ class ModalApp(QMainWindow):
                                   'H1/H2 = coerência: onde as curvas se afastam, a coerência é baixa.')
         self.estimator.currentIndexChanged.connect(self.change_frf_view)
         view_row.addWidget(self.estimator)
-        view_row.addWidget(QLabel('Magnitude:'))
-        self.magnitude_scale = QComboBox()
-        self.magnitude_scale.addItems(MAGNITUDE_SCALES)
-        self.magnitude_scale.setToolTip('Escala do módulo da FRF: linear, dB (20·log10, ref. 1 (m/s²)/N) '
-                                        'ou eixo logarítmico em décadas. Partes real e imaginária ficam lineares.')
-        self.magnitude_scale.currentIndexChanged.connect(self.change_frf_view)
-        view_row.addWidget(self.magnitude_scale)
-        self.log_frequency = QCheckBox('Frequência em log')
-        self.log_frequency.setToolTip('Eixo de frequência logarítmico em todos os gráficos espectrais do Monitor.')
-        self.log_frequency.toggled.connect(self.change_frf_view)
-        view_row.addWidget(self.log_frequency)
         view_row.addWidget(QLabel('Acelerômetro:'))
         self.sensor = QComboBox()
         self.sensor.addItem('A1')
@@ -268,6 +258,18 @@ class ModalApp(QMainWindow):
         plots = QGridLayout(right)
         self.plots = {}
         self.plot_labels = {}
+        # Each spectral plot chooses its own axes: frequency linear/log; FFT and
+        # PSD amplitude linear/log (decades); FRF magnitude linear/dB.
+        self.axis_x = {key: frequency_combo(self.change_frf_view)
+                       for key in ('frf', 'phase', 'fft_force', 'coherence', 'fft_acceleration')}
+        self.axis_y = {key: axis_combo(Y_LOG_SCALES, tip) for key, tip in [
+            ('fft_force', 'Amplitude da FFT da força: linear ou logarítmica (décadas).'),
+            ('fft_acceleration', 'PSD da aceleração: linear ou logarítmica (décadas).')]}
+        self.axis_y['frf'] = axis_combo(MAGNITUDE_SCALES, 'Módulo da FRF: linear ou dB (20·log10, ref. 1 (m/s²)/N). '
+                                                          'Partes real e imaginária ficam lineares.')
+        for combo in self.axis_y.values():
+            combo.currentIndexChanged.connect(self.change_frf_view)
+        self.magnitude_scale = self.axis_y['frf']
         for index, (key, label) in enumerate([
             ('force', 'Força [N] × tempo [s]'), ('frf', 'FRF H1 — módulo [(m/s²)/N] × Hz'),
             ('acceleration', 'Aceleração [m/s²] × tempo [s]'), ('phase', 'FRF H1 — fase [graus] × Hz'),
@@ -277,7 +279,7 @@ class ModalApp(QMainWindow):
             box = QVBoxLayout(panel)
             box.setContentsMargins(0, 0, 0, 0)
             self.plot_labels[key] = QLabel(label)
-            box.addWidget(self.plot_labels[key])
+            box.addLayout(plot_header(self.plot_labels[key], self.axis_y.get(key), self.axis_x.get(key)))
             canvas = ChannelCanvas('#2563eb' if index % 2 == 0 else '#16a34a')
             canvas.x_label = 'Tempo [s]' if key in ('force', 'acceleration') else 'Frequência [Hz]'
             canvas.setMinimumSize(260, 140)
@@ -302,7 +304,7 @@ class ModalApp(QMainWindow):
 
     def change_frf_view(self, *_):
         for key, (_, label, _) in zip(('frf', 'phase'), frf_components(np.array([], complex), self.frf_view.currentIndex(),
-                                                                   magnitude=self.magnitude_scale.currentText())):
+                                                                   magnitude=self.axis_y['frf'].currentText())):
             self.plot_labels[key].setText(self.frf_title(label))
         self.results()
         if self.session and self.session.records and not (self.capture and self.capture.armed):
@@ -723,7 +725,12 @@ class ModalApp(QMainWindow):
             canvas.x_range = (0, maximum)
         elif len(x) > 1:
             canvas.x_range = (float(x[0]), float(x[-1]))
-        canvas.log_x = bool(spectral and self.log_frequency.isChecked())
+        canvas.log_x = bool(key in self.axis_x and self.axis_x[key].currentText() == 'Log')
+        canvas.y_log_labels = bool(key in ('fft_force', 'fft_acceleration') and self.axis_y[key].currentText() == 'Log')
+        if canvas.y_log_labels:
+            # Values drawn as log10 (decades on the axis); zeros are not drawn.
+            y = log10_positive(y)
+            overlay = [(log10_positive(v), color) for v, color in overlay]
         if canvas.log_x and np.any(x > 0):
             # A log axis starts at the first nonzero bin (0 Hz has no position on it).
             canvas.x_range = (float(x[x > 0].min()), canvas.x_range[1])
@@ -781,8 +788,8 @@ class ModalApp(QMainWindow):
         main = choice if choice in ('H2', 'Hv') else 'H1'
         f, h, coh = ensemble(self.session.config, hits, main)
         view = self.frf_view.currentIndex()
-        scale = self.magnitude_scale.currentText()
-        self.plots['frf'].y_log_labels = scale == 'Log' and shows_magnitude(view)
+        scale = self.axis_y['frf'].currentText()
+        self.axis_y['frf'].setEnabled(view in (0, 3))
         keep = reliable_phase_bins(self.session.config, hits, h, coh)
         components = frf_components(h, view, keep, magnitude=scale)
         extra = [[], []]
