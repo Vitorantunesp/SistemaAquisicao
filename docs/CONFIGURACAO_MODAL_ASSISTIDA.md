@@ -166,11 +166,33 @@ a menos de 10 dB acima do ruído são excluídas, evitando reprovar apenas por
 antirressonâncias ou excitação insuficiente localizada. É necessário ter pelo
 menos oito linhas espectrais e 20% da banda desejada avaliáveis.
 
+Para o recorte no bloco final sempre ter amostras disponíveis, as batidas de
+conferência são gravadas com uma **margem de pré-trigger** (pré-trigger sugerido +
+10 ms ou metade dele, o maior). Sem ela, uma batida um pouco mais fraca baixava o
+limiar sugerido (50% da batida mais fraca), o cruzamento das batidas já gravadas
+passava a ocorrer algumas amostras mais cedo e o recorte falhava. Quando o recorte
+ainda não é possível, a mensagem diz o motivo:
+- a força não atingiu o limiar sugerido;
+- faltou registro antes do trigger;
+- faltou registro depois do trigger, porque o bloco sugerido é maior que o gravado.
+  Nesse caso, aumente a **Observação máxima**.
+
 Saturação, duplo impacto, ponto diferente, blocos incompletos ou janela de força
 que corta o contato impedem a aprovação. A coerência complementa os critérios
 de pico e decaimento, não os substitui. Uma inversão da resposta, por exemplo,
 pode manter pico e decaimento semelhantes e reprovar pela coerência.
 Com mais batidas na série, a coerência fica mais representativa.
+
+## Desempenho
+
+O assistente não faz trabalho pesado na thread da interface:
+- **durante a gravação de cada batida**, o fim do decaimento é verificado sobre os dados
+  acumulados de forma incremental, sem reconverter o registro inteiro a cada verificação.
+  Isso mantém a janela responsiva mesmo com observação longa e taxa alta;
+- **ao mudar os critérios** (coerência mínima, parcela da banda, janelas), a reavaliação
+  das batidas roda em segundo plano, 0,3 s depois da última alteração. Os campos
+  continuam editáveis, e **Usar configuração no ensaio** fica bloqueado até o resultado
+  sair.
 
 ## Dados e validação
 

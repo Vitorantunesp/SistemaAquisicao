@@ -83,6 +83,13 @@ def nice_ticks(low, high, count=5):
     return [0. if abs(i) < 1e-12 else round(i*step, 12) for i in range(first, first+n)]
 
 
+def link_zoom(*canvases):
+    """Canvases sharing an x axis follow each other's horizontal zoom."""
+    for canvas in canvases:
+        others = [c for c in canvases if c is not canvas]
+        canvas.zoom_listeners.append(lambda zoom, others=others: [c.set_zoom(zoom, notify=False) for c in others])
+
+
 def log_ticks(low, high, max_count):
     """Positions (log10 values) of 1-2-5 per decade between low and high, thinned to fit."""
     ticks = [math.log10(m)+e for e in range(math.floor(low), math.ceil(high)+1) for m in (1, 2, 5)
@@ -110,14 +117,16 @@ class ChannelCanvas(QWidget):
         self.overlays = []  # extra curves on the same x: [(values, color)], drawn beneath the main one
         self.overlays_above = False  # draw overlays over the main curve instead
         self.y_log_labels = False  # values are log10: ticks per decade, labels and readout as 10**value
-        # Horizontal zoom (opt-in): wheel zooms around the cursor, drag pans,
-        # double click restores. full_x_range/base_y_range come from the owner.
-        self.zoomable_x = False
-        self.zoom_range = None
-        self.full_x_range = None
-        self.base_y_range = None
-        self.zoom_listeners = []
+        # Zoom: wheel = horizontal, Shift+wheel = vertical, right-drag = box,
+        # left-drag = pan, double click = restore. Owners keep assigning the full
+        # x_range/y_range; the properties return the zoomed view. Zoom is kept
+        # per zoom_context (e.g. live stream vs saved hit) and across new data.
+        self.zoomable_x = True
+        self.zoom_context = None
+        self.zoom_listeners = []  # called with the horizontal zoom (or None) after a user zoom
+        self.view_listeners = []  # called (no arguments) after any zoom change
         self._drag = None
+        self._rubber = None
         self.empty_message = 'Aguardando amostras...'
         self.setMouseTracking(True)
 
@@ -175,78 +184,162 @@ class ChannelCanvas(QWidget):
     def y_text(self, value):
         return f'{10**value:.3g}' if self.y_log_labels else f'{value:.4g}'
 
-    # Horizontal zoom ------------------------------------------------------
-    def set_full_view(self, x_range, y_range):
-        """Owner's full ranges; an active zoom is kept and clamped to them."""
-        self.full_x_range, self.base_y_range = tuple(x_range), tuple(y_range)
-        self.apply_zoom()
+    # Zoom -----------------------------------------------------------------
+    @property
+    def x_range(self):
+        base = self.__dict__.get('_base_x', (0, 1))
+        zoom = self._zoom().get('x')
+        if zoom is None or not (base[1] > base[0]):
+            return base
+        a, b = zoom
+        width = b-a
+        if width >= (base[1]-base[0])*(1-1e-9):
+            return base
+        a = min(max(a, base[0]), base[1]-width)
+        return (a, a+width)
 
-    def apply_zoom(self):
-        if self.full_x_range is None:
-            return
-        if self.zoom_range is None:
-            self.x_range, self.y_range = self.full_x_range, self.base_y_range
-            return
-        lo, hi = self.full_x_range
-        a, b = self.zoom_range
-        width = min(b-a, hi-lo)
-        a = min(max(a, lo), hi-width)
-        self.zoom_range = (a, a+width)
-        if width >= (hi-lo)*(1-1e-9):
-            self.zoom_range = None
-            self.x_range, self.y_range = self.full_x_range, self.base_y_range
-            return
-        self.x_range = self.zoom_range
-        # Vertical scale follows what is visible.
-        visible = (np.asarray(self.times) >= a) & (np.asarray(self.times) <= a+width)
-        curves = [np.asarray(self.values)]+[np.asarray(v, float) for v, _ in self.overlays if len(v) == len(self.times)]
-        values = np.concatenate([c[visible] for c in curves]) if len(self.times) else np.array([])
-        values = values[np.isfinite(values)]
-        if len(values):
-            low, high = float(values.min()), float(values.max())
-            margin = max((high-low)*.08, abs(high)*.05, 1e-12)
-            self.y_range = (low-margin, high+margin)
+    @x_range.setter
+    def x_range(self, value):
+        self._base_x = tuple(value)
+
+    @property
+    def y_range(self):
+        base = self.__dict__.get('_base_y', (-1, 1))
+        zoom = self._zoom()
+        if zoom.get('y') is not None:
+            return zoom['y']
+        if zoom.get('x') is None or self.x_range == self.__dict__.get('_base_x'):
+            return base
+        return self._visible_y_range(base)
+
+    @y_range.setter
+    def y_range(self, value):
+        self._base_y = tuple(value)
+
+    def _zoom(self):
+        return self.__dict__.setdefault('_zooms', {}).setdefault(self.__dict__.get('zoom_context'), {})
+
+    def _visible_y_range(self, base):
+        """With only a horizontal zoom, the vertical scale follows what is visible."""
+        a, b = self.x_range
+        key = (a, b, id(self.times), id(self.values), len(self.values), tuple(id(v) for v, _ in self.overlays), base)
+        cache = self.__dict__.get('_y_cache')
+        if cache and cache[0] == key:
+            return cache[1]
+        times = np.asarray(self.times)
+        result = base
+        if len(times) and len(times) == len(self.values):
+            visible = (times >= a) & (times <= b)
+            curves = [np.asarray(self.values, float)]+[np.asarray(v, float) for v, _ in self.overlays if len(v) == len(times)]
+            values = np.concatenate([c[visible] for c in curves])
+            values = values[np.isfinite(values)]
+            if len(values):
+                low, high = float(values.min()), float(values.max())
+                margin = max((high-low)*.08, abs(high)*.05, 1e-12)
+                result = (low-margin, high+margin)
+        self._y_cache = (key, result)
+        return result
+
+    @property
+    def zoom_range(self):
+        """Current horizontal zoom (None = whole range)."""
+        return self._zoom().get('x')
+
+    @property
+    def full_x_range(self):
+        return self.__dict__.get('_base_x')
+
+    def set_full_view(self, x_range, y_range):
+        self.x_range, self.y_range = x_range, y_range
 
     def zoomed(self):
-        return self.zoom_range is not None
+        zoom = self._zoom()
+        return zoom.get('x') is not None or zoom.get('y') is not None
 
     def set_zoom(self, zoom_range, notify=True):
-        self.zoom_range = None if zoom_range is None else tuple(zoom_range)
-        self.apply_zoom()
+        """Horizontal zoom in data units (None restores the whole range)."""
+        zoom = self._zoom()
+        base = self.__dict__.get('_base_x', (0, 1))
+        if zoom_range is not None and zoom_range[1]-zoom_range[0] >= (base[1]-base[0])*(1-1e-9):
+            zoom_range = None
+        zoom['x'] = None if zoom_range is None else (float(zoom_range[0]), float(zoom_range[1]))
+        if zoom['x'] is not None:
+            zoom['x'] = self.x_range  # store clamped
         self.update()
         if notify:
             for listener in self.zoom_listeners:
-                listener(self.zoom_range)
+                listener(zoom['x'])
+        for listener in self.view_listeners:
+            listener()
+
+    def set_y_zoom(self, zoom_range):
+        self._zoom()['y'] = None if zoom_range is None else (float(min(zoom_range)), float(max(zoom_range)))
+        self.update()
+        for listener in self.view_listeners:
+            listener()
 
     def reset_zoom(self):
+        self._zoom()['y'] = None
         self.set_zoom(None)
 
+    def py_to_y(self, pixel, rect=None):
+        rect = rect or self.plot_rect()
+        y0, y1 = self.y_range
+        return y0+(rect.bottom()-pixel)/rect.height()*(y1-y0)
+
+    def _zoom_axis(self, a, b, center, factor, logarithmic):
+        if logarithmic and a > 0 and b > 0 and center > 0:
+            la, lb, lc = math.log10(a), math.log10(b), math.log10(center)
+            na = lc-(lc-la)*factor
+            return 10**na, 10**(na+(lb-la)*factor)
+        start = center-(center-a)*factor
+        return start, start+(b-a)*factor
+
     def wheelEvent(self, event):
-        if not self.zoomable_x or self.full_x_range is None or not len(self.times):
+        if not self.zoomable_x or not len(self.times):
             return super().wheelEvent(event)
-        rect = self.plot_rect()
         steps = event.angleDelta().y()/120
         if not steps:
             return
-        center = self.px_to_x(min(max(event.position().x(), rect.left()), rect.right()), rect)
-        a, b = self.x_range
+        rect = self.plot_rect()
         factor = .8**steps
-        lo, hi = self.full_x_range
-        width = max((b-a)*factor, 5*float(np.median(np.diff(self.times))) if len(self.times) > 1 else 1e-9)
-        if width >= hi-lo:
-            return self.set_zoom(None)
-        fraction = (center-a)/(b-a) if b > a else .5
-        start = center-fraction*width
-        self.set_zoom((start, start+width))
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            y0, y1 = self.y_range
+            center = self.py_to_y(min(max(event.position().y(), rect.top()), rect.bottom()), rect)
+            self.set_y_zoom(self._zoom_axis(y0, y1, center, factor, False))
+            event.accept()
+            return
+        a, b = self.x_range
+        center = self.px_to_x(min(max(event.position().x(), rect.left()), rect.right()), rect)
+        times = np.asarray(self.times)
+        minimum = 5*float(np.median(np.diff(times))) if len(times) > 1 else 1e-12
+        new = self._zoom_axis(a, b, center, factor, self._log_active())
+        if new[1]-new[0] < minimum:
+            return
+        self.set_zoom(new)
         event.accept()
 
     def mousePressEvent(self, event):
-        if self.zoomable_x and self.zoomed() and event.button() == Qt.MouseButton.LeftButton:
-            self._drag = (event.position().x(), self.zoom_range)
+        if self.zoomable_x and event.button() == Qt.MouseButton.RightButton:
+            self._rubber = (event.position(), event.position())
+        elif self.zoomable_x and self.zoomed() and event.button() == Qt.MouseButton.LeftButton:
+            zoom = self._zoom()
+            self._drag = (event.position(), self.x_range if zoom.get('x') else None, zoom.get('y'))
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         self._drag = None
+        if self._rubber is not None:
+            (start, end), self._rubber = self._rubber, None
+            rect = self.plot_rect()
+            # Convert both corners before zooming: an x zoom alone rescales y.
+            xs = sorted((self.px_to_x(start.x(), rect), self.px_to_x(end.x(), rect)))
+            ys = (self.py_to_y(start.y(), rect), self.py_to_y(end.y(), rect))
+            if abs(end.y()-start.y()) > 6:
+                self.set_y_zoom(ys)
+            if abs(end.x()-start.x()) > 6:
+                self.set_zoom(xs)
+            self.update()
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
@@ -255,10 +348,24 @@ class ChannelCanvas(QWidget):
         super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._rubber is not None:
+            self._rubber = (self._rubber[0], event.position())
+            self.update()
+            return
         if self._drag is not None:
-            start, (a, b) = self._drag
-            shift = (event.position().x()-start)/self.plot_rect().width()*(b-a)
-            self.set_zoom((a-shift, b-shift))
+            start, x_zoom, y_zoom = self._drag
+            rect = self.plot_rect()
+            if x_zoom is not None:
+                a, b = x_zoom
+                if self._log_active() and a > 0:
+                    shift = (event.position().x()-start.x())/rect.width()*(math.log10(b)-math.log10(a))
+                    self.set_zoom((10**(math.log10(a)-shift), 10**(math.log10(b)-shift)))
+                else:
+                    shift = (event.position().x()-start.x())/rect.width()*(b-a)
+                    self.set_zoom((a-shift, b-shift))
+            if y_zoom is not None:
+                shift = (event.position().y()-start.y())/rect.height()*(y_zoom[1]-y_zoom[0])
+                self.set_y_zoom((y_zoom[0]+shift, y_zoom[1]+shift))
             return
         rect = self.plot_rect()
         if rect.contains(event.position()) and len(self.times):
@@ -271,6 +378,14 @@ class ChannelCanvas(QWidget):
         else:
             QToolTip.hideText()
         super().mouseMoveEvent(event)
+
+    def paint_rubber(self, painter):
+        if self._rubber is None:
+            return
+        start, end = self._rubber
+        painter.setPen(QPen(QColor('#2563eb'), 1, Qt.PenStyle.DashLine))
+        painter.setBrush(QColor(37, 99, 235, 30))
+        painter.drawRect(QRectF(start, end).normalized())
 
     def paint_frequency_markers(self, painter):
         rect = self.plot_rect()
@@ -344,6 +459,7 @@ class ChannelCanvas(QWidget):
             for values, color in overlays:
                 self.paint_curve(painter, rect, values, color, width=1.2)
         self.paint_frequency_markers(painter)
+        self.paint_rubber(painter)
 
     def paint_curve(self, painter, rect, values, color, style=Qt.PenStyle.SolidLine, width=1.4):
         logarithmic = self._log_active()

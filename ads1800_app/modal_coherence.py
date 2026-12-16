@@ -9,6 +9,11 @@ from ads1800_app.modal import ModalConfig, ensemble, hit_spectra, windows
 
 def project_setup_record(record, config):
     """Resample and align to the final trigger, without inventing missing samples."""
+    return setup_projection(record, config)[0]
+
+
+def setup_projection(record, config):
+    """(aligned data or None, reason): why a hit could not be cut to the final block."""
     source = ModalConfig.from_dict(record['config'])
     values = np.asarray(record['data'])[:, 1:]
     if not np.isclose(source.sample_rate, config.sample_rate):
@@ -19,12 +24,18 @@ def project_setup_record(record, config):
     level = abs(force) if config.polarity == 'Absoluto' else force if config.polarity == 'Positivo' else -force
     crossing = np.flatnonzero(level >= config.threshold)
     if not len(crossing):
-        return None
+        return None, (f'A força de uma batida não atingiu o limiar de trigger sugerido ({config.threshold:.3g} N). '
+                      'Bata com intensidade parecida com as demais.')
     start = int(crossing[0])-config.pre
-    if start < 0 or start+config.n > len(values):
-        return None
+    if start < 0:
+        return None, (f'Faltou registro antes do trigger para o pré-trigger sugerido ({1000*config.pretrigger:.3g} ms). '
+                      'Recomece a conferência.')
+    if start+config.n > len(values):
+        available = (len(values)-start)/config.sample_rate
+        return None, (f'Faltou registro depois do trigger: o bloco sugerido ({config.duration:.3g} s) é maior que o '
+                      f'gravado ({available:.3g} s). Aumente a observação máxima e repita.')
     return np.column_stack([np.arange(config.n)/config.sample_rate,
-                            values[start:start+config.n]])
+                            values[start:start+config.n]]), None
 
 
 def spectrum_density(spectrum, window, fs):
@@ -57,9 +68,9 @@ def assess_setup_coherence(records, config, profiles, sensor=0, *, threshold=.9,
     wf, wa = windows(config)
     spectra, force_noise, response_noise = [], [], []
     for record, profile in zip(records, profiles):
-        data = project_setup_record(record, config)
+        data, reason = setup_projection(record, config)
         if data is None:
-            summary['reasons'] = ['As batidas não cobrem o mesmo bloco e pré-trigger. Aumente a observação e repita.']
+            summary['reasons'] = [reason]
             return result
         F, A, _, _ = hit_spectra(config, data[:, 1], data[:, sensor+2])
         if config.force_window == 'Força':

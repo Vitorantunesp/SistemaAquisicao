@@ -60,6 +60,12 @@ linear ou em dB, e frequência linear ou log escolhida em cada gráfico. Os grá
 no tempo mostram o sinal original e o janelado sobrepostos, com zoom horizontal pela roda
 do mouse.
 
+Todos os gráficos têm zoom: roda (horizontal), Shift + roda (vertical), retângulo com o
+botão direito e duplo clique para restaurar. A forma modal pode ser girada, ampliada e
+vista de cima, de frente ou de lado, com malha colorida pelo deslocamento. A aba **MAC**
+mostra a matriz MAC dos modos, com MPC e MPD, e o relatório inclui MAC, diagrama de
+estabilização, FRF média, estatística das batidas e histórico do tratamento.
+
 A interface de monitoramento da ponte foi incorporada de `MonitorPonte.zip`.
 Abra **iniciar_ponte.bat** (ou execute `monitorar_ponte.py` no PyCharm) para
 usar a imagem da ponte, posicionar sensores, aplicar o passa-banda e consultar

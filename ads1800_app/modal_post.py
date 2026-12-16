@@ -321,6 +321,13 @@ def export_results(result, directory):
             for i, mode in enumerate(result['modes'], 1):
                 for sensor, value in mode['output_shape'].items():
                     writer.writerow([i, sensor, value, mode['output_shape_imag'][sensor], mode['residue_rank_one_error']])
+    if result['modes']:
+        matrix = mac_matrix(result['modes'])
+        with (directory/'mac.csv').open('w', newline='', encoding='utf-8-sig') as stream:
+            writer = csv.writer(stream, delimiter=';')
+            writer.writerow(['MAC']+[f"modo_{i+1}_{m['frequency_hz']:.4g}Hz" for i, m in enumerate(result['modes'])])
+            for i, row in enumerate(matrix):
+                writer.writerow([f"modo_{i+1}_{result['modes'][i]['frequency_hz']:.4g}Hz"]+[f'{v:.6f}' for v in row])
     if 'stabilization' in result:
         with (directory/'estabilizacao.csv').open('w', newline='', encoding='utf-8-sig') as stream:
             writer = csv.writer(stream, delimiter=';')
@@ -498,3 +505,50 @@ def average_frf_magnitude(frfs):
     with np.errstate(invalid='ignore'):
         mean = np.where(count > 0, np.where(finite, magnitude, 0).sum(axis=0)/np.maximum(count, 1), np.nan)
     return mean, count
+
+
+def mode_vectors(modes):
+    """Complex shape vectors of the modes over the points common to all of them."""
+    if not modes:
+        return [], np.zeros((0, 0), complex)
+    names = [n for n in modes[0]['shape'] if all(n in m['shape'] for m in modes)]
+    vectors = np.asarray([[m['shape'][n]+1j*m.get('shape_imag', {}).get(n, 0.) for n in names] for m in modes], complex)
+    return names, vectors
+
+
+def mac_matrix(modes):
+    """Modal Assurance Criterion between every pair of modes (1 = same shape, 0 = orthogonal)."""
+    _, vectors = mode_vectors(modes)
+    if not len(vectors):
+        return np.zeros((0, 0))
+    cross = vectors.conj() @ vectors.T
+    energy = np.real(np.einsum('ij,ij->i', vectors.conj(), vectors))
+    with np.errstate(divide='ignore', invalid='ignore'):
+        mac = np.abs(cross)**2/np.outer(energy, energy)
+    return np.where(np.outer(energy, energy) > 0, np.real(mac), np.nan)
+
+
+def mac_pairs(matrix, threshold):
+    """Off-diagonal pairs (i, j, MAC), i < j, at or above ``threshold``, most similar first."""
+    pairs = [(i, j, float(matrix[i, j])) for i in range(len(matrix)) for j in range(i+1, len(matrix))
+             if np.isfinite(matrix[i, j]) and matrix[i, j] >= threshold]
+    return sorted(pairs, key=lambda item: -item[2])
+
+
+def mode_complexity(mode):
+    """MPC (1 = real, collinear phases) and MPD in degrees (0 = real) of one mode shape."""
+    vector = np.asarray([v+1j*mode.get('shape_imag', {}).get(n, 0.) for n, v in mode['shape'].items()], complex)
+    magnitude = np.abs(vector)
+    if not len(vector) or magnitude.sum() <= 0:
+        return {'mpc': None, 'mpd_deg': None}
+    sxx, syy, sxy = float(vector.real @ vector.real), float(vector.imag @ vector.imag), float(vector.real @ vector.imag)
+    eigen = np.linalg.eigvalsh([[sxx, sxy], [sxy, syy]])
+    mpc = float(((eigen[1]-eigen[0])/(eigen[1]+eigen[0]))**2) if eigen.sum() > 0 else None
+    # Mean phase deviation from the best-fit straight line through the complex components.
+    _, _, vt = np.linalg.svd(np.column_stack([vector.real, vector.imag]), full_matrices=False)
+    angle = np.arctan2(vt[0, 1], vt[0, 0])
+    aligned = vector*np.exp(-1j*angle)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        deviation = np.arccos(np.clip(np.abs(aligned.real)/np.where(magnitude > 0, magnitude, 1), 0, 1))
+    mpd = float(np.degrees(np.sum(magnitude*deviation)/magnitude.sum()))
+    return {'mpc': mpc, 'mpd_deg': mpd}

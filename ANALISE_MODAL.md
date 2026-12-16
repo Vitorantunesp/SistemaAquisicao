@@ -243,15 +243,36 @@ atenua: o decaimento sob a exponencial, ou a força de sinal oposto fora do cont
 Tukey adaptativa. Durante a espera do trigger, os gráficos mostram o sinal ao vivo, sem a
 curva janelada.
 
-**Zoom no tempo** (força e aceleração):
-- a roda do mouse aproxima ou afasta em torno do cursor;
-- arrastar com o botão esquerdo desloca o trecho;
-- **duplo clique** ou **Restaurar zoom** volta ao registro inteiro.
+Os gráficos de força e aceleração têm o botão **Restaurar zoom**. O zoom é sincronizado
+entre os dois (mesmo trecho de tempo) e mantido ao trocar de batida. A exibição ao vivo,
+durante a espera do trigger, tem seu próprio zoom, separado do zoom das batidas salvas.
 
-O zoom é sincronizado entre força e aceleração (mesmo trecho de tempo). O eixo vertical se
-ajusta ao trecho visível, e todas as amostras do trecho são desenhadas. O zoom é mantido ao
-trocar de batida e não é afetado pela exibição ao vivo. É apenas visualização: nenhum
-cálculo ou arquivo muda.
+### Zoom nos gráficos
+
+Todos os gráficos do Monitor, do pós-processamento (comparação de FRFs, coerências e
+diagrama de estabilização) e do assistente têm zoom:
+
+| Ação | Efeito |
+|---|---|
+| Roda do mouse | zoom horizontal em torno do cursor |
+| Shift + roda | zoom vertical em torno do cursor |
+| Arrastar com o botão **direito** | zoom do retângulo desenhado (nos dois eixos) |
+| Arrastar com o botão esquerdo | desloca o trecho com zoom |
+| Duplo clique | volta à faixa inteira |
+
+- Em eixo de frequência logarítmico, o zoom e o deslocamento são proporcionais em décadas.
+- Com zoom só horizontal, o eixo vertical se ajusta ao trecho visível. Todas as amostras
+  do trecho são desenhadas, então um zoom profundo não perde detalhe.
+- O zoom é mantido quando os dados são redesenhados: nova batida, nova média, mudança de
+  estimador ou de escala.
+- Gráficos com o mesmo eixo acompanham o zoom um do outro: força e aceleração; magnitude
+  e fase da FRF, no Monitor e na comparação do pós-processamento; e, no assistente, os
+  gráficos no tempo e as PSDs.
+- No diagrama de estabilização, o clique simples continua marcando polos. Ali, o
+  deslocamento é feito com **Shift + arrastar**, e o duplo clique restaura quando feito
+  fora de um polo.
+
+O zoom é apenas visualização: nenhum cálculo ou arquivo muda.
 
 ### Escalas dos gráficos
 
@@ -433,6 +454,19 @@ Na aba **3. Pós-processamento modal**, após parar a aquisição ou abrir um en
 5. Selecione uma linha da tabela para animar a forma modal, pausar a animação ou
    alterar sua ampliação. A tabela inferior contém os valores assinados em cada
    ponto. A maior componente é normalizada para +1; não são deslocamentos em metros.
+   Na vista da forma modal:
+   - **arrastar** gira (azimute e elevação), a **roda** dá zoom, **Shift + arrastar** ou
+     o botão do meio desloca, e o **duplo clique** restaura;
+   - **Vista** oferece Isométrica, Superior (XY), Frontal (XZ) e Lateral (YZ). A vista
+     superior tem a mesma orientação da geometria da configuração: X para a direita e Y
+     para cima;
+   - **Malha** liga a superfície triangulada (Delaunay) entre os pontos medidos, colorida
+     pelo deslocamento (azul +Z, laranja −Z, mais clara perto de zero). Com menos de três
+     pontos ou pontos alinhados, só os pontos aparecem;
+   - os nomes dos pontos e dos acelerômetros ficam desligados por padrão (caixas **Nomes
+     dos pontos** e **Nomes dos acelerômetros**). Ao passar o mouse sobre um ponto,
+     aparecem o nome e o valor modal;
+   - pequenos eixos X/Y/Z no canto indicam a orientação atual.
 6. Compare FRF medida (azul) e ajustada (laranja), escolhendo cada ponto. O erro
    mostrado usa a FRF complexa nos bins válidos, não somente seu módulo. Revise
    candidatos e faixa se o ajuste não representar as ressonâncias medidas.
@@ -501,8 +535,9 @@ seleção manual. Clique em uma ocorrência de cada modo e em **Aplicar polos
 selecionados (LSFD)** para recalcular. Evite selecionar várias ordens do mesmo modo.
 
 As frequências selecionadas aparecem como linhas tracejadas no diagrama, na
-comparação de FRFs e nos gráficos espectrais da aquisição. O Auto-MAC compara
-as formas selecionadas; com um único ponto não permite distinguir formas.
+comparação de FRFs e nos gráficos espectrais da aquisição. A matriz MAC (aba **MAC**,
+descrita abaixo) compara as formas selecionadas; com um único ponto não permite
+distinguir formas.
 A animação preserva a fase relativa das componentes complexas. O relatório inclui
 partes real e imaginária das formas, constantes modais, formas reais equivalentes,
 Auto-MAC e `estabilizacao.csv`, além dos arquivos descritos acima.
@@ -568,6 +603,28 @@ Referências: [B&K — Structural Testing, Part 2](https://www.bksv.com/doc/br05
 [artigo sobre aplicação e correção da janela exponencial](https://www.sciencedirect.com/science/article/pii/S0888327096900849),
 [SciPy — least_squares](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.least_squares.html).
 
+### Matriz MAC
+
+A aba **MAC** do pós-processamento mostra o Modal Assurance Criterion entre todos os
+pares de modos identificados, nos dois motores (sdypy-EMA e ajuste próprio):
+
+MAC(i, j) = |φᵢᴴ φⱼ|² / ((φᵢᴴ φᵢ)(φⱼᴴ φⱼ))
+
+calculado com a forma complexa nos pontos comuns a todos os modos. O valor 1 indica a
+mesma forma (a escala e o sinal não importam) e 0 indica formas ortogonais; a diagonal
+vale 1. O mapa de cores vai de branco (0) a azul-escuro (1), com o valor em cada célula
+e o valor exato ao passar o mouse.
+
+Pares fora da diagonal com MAC igual ou acima do limite ajustável (padrão 0,90) recebem
+contorno vermelho e são listados abaixo do mapa. Isso indica modos pouco distinguíveis
+com a malha medida: pontos insuficientes ou mal distribuídos, modo duplicado ou polo
+espúrio. A aba também mostra a complexidade de cada modo:
+- **MPC** (colinearidade de fase): 1 = modo real;
+- **MPD** (desvio médio de fase): 0° = modo real.
+
+Valores longe disso indicam modo complexo, por amortecimento não proporcional, modos
+próximos ou ruído. A matriz é exportada em `mac.csv` com os demais resultados.
+
 ### Interpretação das formas e limitações
 
 Para uma estrutura linear, recíproca e com modos reais, o coeficiente modal da FRF
@@ -577,9 +634,9 @@ Não há normalização por massa nem intervalos estatísticos de confiança.
 O motor sdypy-EMA permite formas complexas e diagrama de estabilização;
 o motor alternativo mantém a hipótese de modos reais.
 
-A animação representa apenas os graus de liberdade Z nos pontos medidos, em
-perspectiva do plano XY. Não interpola uma superfície entre pontos nem atribui
-deformação aos vértices não medidos do contorno. O marcador do acelerômetro indica
+A animação representa apenas os graus de liberdade Z nos pontos medidos. A malha
+liga os pontos medidos por triângulos planos, como recurso visual: não é uma
+interpolação física, e os vértices não medidos do contorno não recebem deformação. O marcador do acelerômetro indica
 a posição da referência, não um apoio ou restrição de deslocamento. A animação
 é lenta e a amplitude é ampliada para visualização; não reproduz o tempo físico.
 
@@ -605,6 +662,17 @@ coerências mínimas/médias por FRF e valores nos bins próximos de cada modo,
 curvas de coerência, figuras dos modos e tabelas XY/Z real/Z imaginário/|Z|.
 No MIMO, as componentes nos acelerômetros aparecem em uma tabela de saída com
 escala própria. Também lista as capturas usadas e os alertas do ajuste.
+
+Seções adicionais, numeradas automaticamente:
+- **MPC e MPD** de cada modo na tabela de frequências;
+- **Matriz MAC**, em mapa de cores com valores, e os pares de modos com MAC ≥ 0,90;
+- **Diagrama de estabilização**, quando o motor sdypy-EMA foi usado;
+- **FRF média de todos os pontos**, em dB, medida e ajustada, com os modos marcados e a
+  **coerência média** abaixo, com a linha da coerência mínima;
+- **Batidas por ponto**: aceitas, rejeitadas, desabilitadas e pendentes, pico médio,
+  variação do pico e duração média do contato (Tukey adaptativa);
+- **Histórico de tratamento e exclusões**, quando houve mudanças de tratamento durante o
+  ensaio (valores antes → depois) ou batidas excluídas.
 
 As figuras modais mostram a parte real em fase 0°, sem interpolar pontos não
 medidos. Z modal é adimensional, sem normalização por massa; não é deslocamento

@@ -33,6 +33,10 @@ class SetupUiTests(unittest.TestCase):
             time.sleep(.01)
         self.assertTrue(condition())
 
+    def settle(self, dialog):
+        """Criteria are re-evaluated in the background after a short pause."""
+        self.wait(lambda: not dialog.evaluation_pending and not dialog.evaluation_timer.isActive() and not dialog.busy)
+
     def close_dialog(self, dialog):
         self.wait(lambda: not dialog.busy)
         dialog.reject()
@@ -197,6 +201,8 @@ class SetupUiTests(unittest.TestCase):
                     self.app.processEvents()
                     dialog.grab().save(str(Path(expo_preview)/'janelas_exponenciais.png'))
                 dialog.response_window.setCurrentText('Retangular')
+                self.assertFalse(dialog.apply_button.isEnabled())  # until re-evaluated
+                self.settle(dialog)
                 dialog.redraw()
                 self.assertEqual(len(dialog.plots['acceleration'].window_weights), 0)
                 self.assertTrue(dialog.study.validated, dialog.quality_label.text())
@@ -209,8 +215,14 @@ class SetupUiTests(unittest.TestCase):
                 self.assertFalse(dialog.apply_button.isEnabled())
                 dialog.force_width.setValue(correct_width)
                 self.assertFalse(dialog.window_error)
+                # Several quick edits collapse into one background evaluation.
+                for value in (.91, .92, .9):
+                    dialog.coherence_threshold.setValue(value)
+                self.assertTrue(dialog.evaluation_timer.isActive())
+                self.settle(dialog)
                 self.assertTrue(dialog.study.validated)
-                dialog.coherence_threshold.setValue(.9)
+                self.assertAlmostEqual(dialog.study.coherence_threshold, .9)
+                self.assertTrue(dialog.apply_button.isEnabled())
                 dialog.psd_mode.setCurrentIndex(0)
                 preview = os.environ.get('MODAL_SETUP_PREVIEW_DIR')
                 if preview:

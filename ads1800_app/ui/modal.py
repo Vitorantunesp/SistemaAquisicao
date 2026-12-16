@@ -23,7 +23,7 @@ from ads1800_app.controller import AcquisitionController
 from ads1800_app.modal import (ModalConfig, ImpactCapture, ModalSession, ensemble, processed_signals,
                                acceleration_psd, reliable_phase_bins, hit_spectra)
 from ads1800_app.monitor_signal import StreamingBandpass
-from ads1800_app.ui.plots import ChannelCanvas, DisplayBuffer
+from ads1800_app.ui.plots import ChannelCanvas, link_zoom, DisplayBuffer
 from ads1800_app.ui.modal_post import PostPanel
 from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, log10_positive
 from ads1800_app.ui.axis_controls import Y_LOG_SCALES, axis_combo, frequency_combo, plot_header
@@ -298,13 +298,12 @@ class ModalApp(QMainWindow):
                 extra = QPushButton('Restaurar zoom')
                 extra.setToolTip('Volta a mostrar o registro inteiro (também: duplo clique no gráfico).')
                 extra.setEnabled(False)
-                extra.clicked.connect(lambda: self.plots['force'].reset_zoom())
+                extra.clicked.connect(self.reset_time_zoom)
                 self.zoom_buttons[key] = extra
             box.addLayout(plot_header(self.plot_labels[key], self.axis_y.get(key), self.axis_x.get(key), extra))
             canvas = ChannelCanvas('#2563eb' if index % 2 == 0 else '#16a34a')
             canvas.x_label = 'Tempo [s]' if key in ('force', 'acceleration') else 'Frequência [Hz]'
             if key in ('force', 'acceleration'):
-                canvas.zoomable_x = True
                 canvas.overlays_above = True  # the windowed signal stays visible where both coincide
                 canvas.setToolTip('Roda do mouse: zoom no tempo · arrastar: deslocar · duplo clique: registro inteiro')
             canvas.setMinimumSize(260, 140)
@@ -314,6 +313,10 @@ class ModalApp(QMainWindow):
                 # Force and acceleration share the time axis: zoom one, zoom both.
                 for one, other in (('force', 'acceleration'), ('acceleration', 'force')):
                     self.plots[one].zoom_listeners.append(lambda zoom, other=other: self.zoom_linked(other, zoom))
+            if key == 'fft_acceleration':
+                link_zoom(self.plots['frf'], self.plots['phase'])  # magnitude and phase of the same FRF
+            if key in ('force', 'acceleration'):
+                canvas.view_listeners.append(self.update_zoom_buttons)
             plots.addWidget(panel, index//2, index % 2)
         self.quality = QLabel('Qualidade: aguardando batida.\nClique em uma captura para rever seus sinais.')
         self.quality.setWordWrap(True)
@@ -742,13 +745,26 @@ class ModalApp(QMainWindow):
 
     def zoom_linked(self, key, zoom):
         self.plots[key].set_zoom(zoom, notify=False)
+        self.update_zoom_buttons()
+
+    def reset_time_zoom(self):
+        for key in ('force', 'acceleration'):
+            self.plots[key].reset_zoom()
+        self.update_zoom_buttons()
+
+    def update_zoom_buttons(self):
+        zoomed = self.plots['force'].zoomed() or self.plots['acceleration'].zoomed()
         for button in self.zoom_buttons.values():
-            button.setEnabled(zoom is not None)
+            button.setEnabled(zoomed)
 
     def plot(self, key, x, y, fixed=None, overlay=None, live=False):
         """``overlay``: extra curves on the same x, as [(values, color)].
         ``live``: rolling display while armed; the time zoom applies to saved hits only."""
         canvas = self.plots[key]
+        if key in ('force', 'acceleration'):
+            # The live stream (time relative to now) and saved hits (time from the
+            # trigger) keep separate zooms.
+            canvas.zoom_context = 'live' if live else 'hit'
         x, y = np.asarray(x), np.asarray(y)
         overlay = [(np.asarray(v, float), color) for v, color in (overlay or [])]
         spectral = key in ('fft_force', 'fft_acceleration', 'frf', 'phase', 'coherence')
@@ -784,11 +800,8 @@ class ModalApp(QMainWindow):
             low, high = float(valid.min()), float(valid.max())
             margin = max((high-low)*.08, abs(high)*.01, 1e-12)
             canvas.y_range = (low-margin, high+margin)
-        if canvas.zoomable_x:
-            if live:
-                canvas.full_x_range = None  # keep the zoom for the next hit, show the live window whole
-            else:
-                canvas.set_full_view(canvas.x_range, canvas.y_range)
+        if key in ('force', 'acceleration'):
+            self.update_zoom_buttons()
         canvas.update()
 
     def show_hit(self, record):

@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFo
     QCheckBox, QTableWidget, QHeaderView, QSplitter, QSpinBox)
 from PyQt6.QtCore import Qt
 
-from ads1800_app.ui.plots import ChannelCanvas
+from ads1800_app.ui.plots import ChannelCanvas, link_zoom
 from ads1800_app.ui.modal_setup_plots import WindowCanvas, TriggerCanvas
 
 
@@ -157,6 +157,9 @@ def build_setup_layout(owner):
             box.addWidget(canvas, 1)
             owner.plots[key], owner.plot_labels[key] = canvas, label
             panels.addLayout(box, row, col)
+    # Time plots share the hit's time axis; spectra share the frequency axis.
+    link_zoom(owner.plots['force'], owner.plots['acceleration'])
+    link_zoom(owner.plots['force_psd'], owner.plots['acceleration_psd'])
     right.addLayout(panels, 1)
     owner.results = QTableWidget(0, 5)
     owner.results.setHorizontalHeaderLabels(['Batida', 'Pico [N]', 'Decaimento [s]', 'Contato [ms]', 'Situação'])

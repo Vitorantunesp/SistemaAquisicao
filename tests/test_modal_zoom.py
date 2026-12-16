@@ -93,6 +93,115 @@ class CanvasZoomTests(unittest.TestCase):
         self.assertIsNone(canvas.zoom_range)
 
 
+def wheel_mod(canvas, x, y, steps, modifiers):
+    position = QPointF(x, y)
+    event = QWheelEvent(position, canvas.mapToGlobal(position), QPoint(0, 0), QPoint(0, int(120*steps)),
+                        Qt.MouseButton.NoButton, modifiers, Qt.ScrollPhase.NoScrollPhase, False)
+    canvas.wheelEvent(event)
+
+
+def mouse_event(canvas, kind, x, y, button, buttons=None):
+    from PyQt6.QtGui import QMouseEvent
+    position = QPointF(x, y)
+    return QMouseEvent(kind, position, canvas.mapToGlobal(position), button,
+                       button if buttons is None else buttons, Qt.KeyboardModifier.NoModifier)
+
+
+class GeneralZoomTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def canvas(self):
+        canvas = ChannelCanvas('#000')
+        canvas.resize(600, 300)
+        canvas.times = np.linspace(0, 100, 1001)
+        canvas.values = np.sin(canvas.times)
+        canvas.x_range, canvas.y_range = (0, 100), (-2, 2)
+        return canvas
+
+    def test_zoom_is_default_and_survives_new_data(self):
+        canvas = self.canvas()
+        self.assertTrue(canvas.zoomable_x)
+        canvas.set_zoom((10, 20))
+        canvas.x_range = (0, 100)  # owner redraws with the full range
+        self.assertEqual(canvas.x_range, (10, 20))
+        canvas.reset_zoom()
+        self.assertEqual(canvas.x_range, (0, 100))
+
+    def test_vertical_zoom_with_shift(self):
+        from PyQt6.QtCore import QEvent
+        canvas = self.canvas()
+        rect = canvas.plot_rect()
+        wheel_mod(canvas, rect.center().x(), rect.center().y(), 2, Qt.KeyboardModifier.ShiftModifier)
+        y0, y1 = canvas.y_range
+        self.assertAlmostEqual(y1-y0, 4*.64, places=6)
+        self.assertEqual(canvas.x_range, (0, 100))  # x untouched
+        canvas.mouseDoubleClickEvent(mouse_event(canvas, QEvent.Type.MouseButtonDblClick, 10, 10, Qt.MouseButton.LeftButton))
+        self.assertEqual(canvas.y_range, (-2, 2))
+
+    def test_box_zoom_with_right_button(self):
+        from PyQt6.QtCore import QEvent
+        canvas = self.canvas()
+        rect = canvas.plot_rect()
+        x0, x1 = rect.left()+rect.width()*.2, rect.left()+rect.width()*.4
+        ya, yb = rect.top()+rect.height()*.25, rect.top()+rect.height()*.75
+        canvas.mousePressEvent(mouse_event(canvas, QEvent.Type.MouseButtonPress, x0, ya, Qt.MouseButton.RightButton))
+        canvas.mouseMoveEvent(mouse_event(canvas, QEvent.Type.MouseMove, x1, yb, Qt.MouseButton.RightButton))
+        canvas.grab()  # rubber band drawn
+        canvas.mouseReleaseEvent(mouse_event(canvas, QEvent.Type.MouseButtonRelease, x1, yb, Qt.MouseButton.RightButton,
+                                             Qt.MouseButton.NoButton))
+        a, b = canvas.x_range
+        self.assertAlmostEqual(a, 20, places=6)
+        self.assertAlmostEqual(b, 40, places=6)
+        self.assertAlmostEqual(canvas.y_range[0], -1, places=6)
+        self.assertAlmostEqual(canvas.y_range[1], 1, places=6)
+
+    def test_log_axis_zooms_in_decades(self):
+        canvas = self.canvas()
+        canvas.times = np.linspace(1, 1000, 10000)
+        canvas.values = np.ones(10000)
+        canvas.x_range = (1, 1000)
+        canvas.log_x = True
+        rect = canvas.plot_rect()
+        wheel_mod(canvas, rect.left()+rect.width()/3, rect.center().y(), 1, Qt.KeyboardModifier.NoModifier)  # at 10 Hz
+        a, b = canvas.x_range
+        self.assertAlmostEqual(np.log10(b)-np.log10(a), 3*.8, places=6)
+        self.assertAlmostEqual(canvas.px_to_x(rect.left()+rect.width()/3, rect), 10, places=4)
+
+    def test_contexts_and_links(self):
+        from ads1800_app.ui.plots import link_zoom
+        a, b = self.canvas(), self.canvas()
+        link_zoom(a, b)
+        calls = []
+        b.view_listeners.append(lambda: calls.append(1))
+        a.set_zoom((30, 40))
+        self.assertEqual(b.x_range, (30, 40))
+        self.assertTrue(calls)
+        a.zoom_context = 'live'
+        self.assertEqual(a.x_range, (0, 100))  # other context: whole range
+        a.zoom_context = None
+        self.assertEqual(a.x_range, (30, 40))
+
+    def test_stabilization_zoom(self):
+        from PyQt6.QtCore import QEvent
+        from ads1800_app.ui.stabilization import StabilizationCanvas
+        canvas = StabilizationCanvas()
+        canvas.resize(600, 400)
+        mode = dict(frequency_hz=50., damping_ratio=.01, pole_order_index=0, pole_index=0, stability='estavel',
+                    mac=None, warnings=[])
+        canvas.set_result({'settings': {'fmin': 0, 'fmax': 100}, 'modes': [mode],
+                           'stabilization': {'orders': [{'order': 2, 'modes': [mode]}]}})
+        rect = canvas.plot_rect()
+        wheel_mod(canvas, rect.center().x(), rect.center().y(), 3, Qt.KeyboardModifier.NoModifier)
+        lo, hi = canvas.band()
+        self.assertAlmostEqual(hi-lo, 100*.8**3, places=6)
+        canvas.grab()
+        canvas.mouseDoubleClickEvent(mouse_event(canvas, QEvent.Type.MouseButtonDblClick, rect.left()+2, rect.top()+2,
+                                                 Qt.MouseButton.LeftButton))
+        self.assertEqual(canvas.band(), (0, 100))
+
+
 class MonitorWindowedTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -139,6 +248,10 @@ class MonitorWindowedTests(unittest.TestCase):
                 self.assertEqual(window.plots['force'].x_range, (-5, 0))
                 window.show_hit(window.session.records[1])
                 self.assertEqual(window.plots['force'].x_range, (0, .05))
+                # Spectral plots zoom too; magnitude and phase follow each other.
+                window.plots['frf'].set_zoom((20, 60))
+                self.assertEqual(window.plots['phase'].x_range, (20, 60))
+                window.plots['frf'].reset_zoom()
                 window.zoom_buttons['force'].click()
                 self.assertIsNone(window.plots['force'].zoom_range)
                 self.assertIsNone(window.plots['acceleration'].zoom_range)

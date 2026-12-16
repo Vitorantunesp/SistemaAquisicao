@@ -10,14 +10,16 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLa
     QComboBox, QSplitter, QSlider, QTabWidget, QFileDialog, QGroupBox, QCheckBox, QMessageBox)
 
 from ads1800_app.modal_post import (PostSettings, StabilitySettings, prepare_data, fit_modes, export_results,
-                                    average_frf_magnitude)
+                                    average_frf_magnitude, mac_pairs)
 from ads1800_app.modal import FORCE_WINDOWS, RESPONSE_WINDOWS
 from ads1800_app.modal_ema import identify_ema, reconstruct_ema
 from ads1800_app.ui.stabilization import StabilizationCanvas
 from ads1800_app.ui.modal_coherence_view import CoherencePage
-from ads1800_app.ui.plots import ChannelCanvas, envelope_indices
+from ads1800_app.ui.plots import ChannelCanvas, envelope_indices, link_zoom
 from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, shows_magnitude, magnitude_values
 from ads1800_app.ui.axis_controls import axis_combo, frequency_combo, plot_header
+from ads1800_app.ui.mode_view import ModeView, VIEWS
+from ads1800_app.ui.mac_view import MacPage
 from ads1800_app.frf_phase import PHASE_COHERENCE_MIN, reliable_bins
 
 AVERAGE_ITEM = 'Média de todos os pontos'
@@ -40,72 +42,6 @@ class Comparison(ChannelCanvas):
         # Same x/y mapping as the measured curve (log frequency included).
         self.paint_curve(p, rect, np.asarray(self.model, float), '#e87916', Qt.PenStyle.DashLine, 1.5)
         self.paint_frequency_markers(p)
-
-
-class ModeView(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.setMinimumSize(400, 300)
-        self.config = None
-        self.shape = {}
-        self.shape_imag = {}
-        self.mode_label = 'Nenhum modo selecionado'
-        self.phase = 0
-        self.amplitude = .25
-        self.speed = .5
-        self.playing = True
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.tick)
-        self.timer.start(40)
-
-    def tick(self):
-        if self.playing and self.isVisible() and self.shape:
-            self.phase = (self.phase+2*np.pi*self.speed*.04) % (2*np.pi)
-            self.update()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.fillRect(self.rect(), QColor('#f8fafc'))
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self.config is None:
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, 'Abra um ensaio e calcule os modos.')
-            return
-        c = self.config
-        xy = np.asarray([*c.outline, *[v[1:] for v in c.points], *[s['position'] for s in c.sensors]], float)
-        center = (xy.min(axis=0)+xy.max(axis=0))/2
-        span = max(float(np.ptp(xy, axis=0).max()), 1e-6)
-        relative = xy-center
-        plan_x = .86*relative[:, 0]-.5*relative[:, 1]
-        plan_y = .3*relative[:, 0]+.52*relative[:, 1]
-        scale = min((self.width()-160)/max(float(np.ptp(plan_x)), span*.1),
-                    (self.height()-100)/max(float(np.ptp(plan_y))+2*span*self.amplitude, span*.1))
-        def pos(v, z=0):
-            x, y = np.asarray(v)-center
-            return QPointF(self.width()/2+scale*(.86*x-.5*y), self.height()/2+scale*(.3*x+.52*y-z))
-        p.setBrush(QColor('#e2e8f0'))
-        p.setPen(QPen(QColor('#94a3b8'), 1, Qt.PenStyle.DashLine))
-        p.drawPolygon(QPolygonF([pos(v) for v in c.outline]))
-        for name, x, y in c.points:
-            reference = pos([x, y])
-            measured = name in self.shape
-            displacement = (self.shape.get(name, 0)*np.cos(self.phase)-self.shape_imag.get(name, 0)*np.sin(self.phase))*span*self.amplitude
-            moving = pos([x, y], displacement)
-            p.setPen(QPen(QColor('#64748b'), 1, Qt.PenStyle.DotLine))
-            p.drawLine(reference, moving)
-            p.setPen(QPen(QColor('#475569'), 1))
-            p.setBrush(QColor('#94a3b8' if not measured else '#2563eb' if self.shape[name] >= 0 else '#e87916'))
-            p.drawEllipse(moving, 5, 5)
-            p.drawText(moving+QPointF(8, -8), f'{name}' if measured else f'{name} (sem estimativa)')
-        for sensor in c.sensors:
-            a = pos(sensor['position'])
-            p.setPen(QPen(QColor('#16a34a'), 2))
-            p.drawLine(a+QPointF(-6, -6), a+QPointF(6, 6))
-            p.drawLine(a+QPointF(-6, 6), a+QPointF(6, -6))
-            p.drawText(a+QPointF(8, 16), sensor['name']+' (posição do sensor)')
-        p.setPen(QColor('#334155'))
-        p.drawText(12, 22, self.mode_label)
-        p.drawText(12, 42, 'Deslocamento relativo em Z · perspectiva do plano XY')
-        p.drawText(12, self.height()-15, 'Amplitude ampliada; animação lenta, sem escala física de tempo.')
 
 
 class PostPanel(QWidget):
@@ -236,6 +172,23 @@ class PostPanel(QWidget):
         amplitude.valueChanged.connect(self.set_amplitude)
         animation.addWidget(amplitude)
         right_box.addLayout(animation)
+        display = QHBoxLayout()
+        display.addWidget(QLabel('Vista:'))
+        self.view_choice = QComboBox()
+        self.view_choice.addItems(list(VIEWS))
+        self.view_choice.setToolTip('Vistas prontas; arraste no desenho para girar livremente.')
+        self.view_choice.activated.connect(lambda _: self.view.set_view(self.view_choice.currentText()))
+        display.addWidget(self.view_choice)
+        self.view_options = {}
+        for key, text, checked in (('show_mesh', 'Malha', True), ('show_point_labels', 'Nomes dos pontos', False),
+                                   ('show_sensors', 'Acelerômetros', True), ('show_sensor_labels', 'Nomes dos acelerômetros', False)):
+            box = QCheckBox(text)
+            box.setChecked(checked)
+            box.toggled.connect(lambda value, key=key: (setattr(self.view, key, value), self.view.update()))
+            display.addWidget(box)
+            self.view_options[key] = box
+        display.addStretch()
+        right_box.addLayout(display)
         comparison_row = QHBoxLayout()
         self.comparison_legend = QLabel('FRF azul: medida · laranja: ajustada')
         comparison_row.addWidget(self.comparison_legend)
@@ -252,6 +205,7 @@ class PostPanel(QWidget):
         self.comparison_x = [frequency_combo(self.show_comparison), frequency_combo(self.show_comparison)]
         self.comparison = Comparison()
         self.comparison_secondary = Comparison()
+        link_zoom(self.comparison, self.comparison_secondary)  # same frequency axis
         self.comparison_labels = [QLabel('Magnitude [(m/s²)/N]'), QLabel('Fase [graus]')]
         comparison_charts = QHBoxLayout()
         for label, canvas, y, x in zip(self.comparison_labels, (self.comparison, self.comparison_secondary),
@@ -280,10 +234,12 @@ class PostPanel(QWidget):
         self.apply_poles.clicked.connect(self.reconstruct)
         self.stability_canvas.selection_changed.connect(self.selection_updated)
         stability_box.addWidget(self.apply_poles)
-        self.mac_label = QLabel('Auto-MAC disponível após selecionar modos.')
+        self.mac_label = QLabel('Matriz MAC na aba MAC, após selecionar modos.')
         self.mac_label.setWordWrap(True)
         stability_box.addWidget(self.mac_label)
         self.result_tabs.addTab(stability_page, 'Diagrama de estabilização')
+        self.mac_page = MacPage()
+        self.result_tabs.addTab(self.mac_page, 'MAC')
         self.coherence = CoherencePage(self)
         self.result_tabs.addTab(self.coherence, 'Coerências')
         splitter.addWidget(self.result_tabs)
@@ -443,7 +399,8 @@ class PostPanel(QWidget):
             canvas.times = canvas.values = canvas.model = np.array([])
             canvas.update()
         self.stability_canvas.set_result(None)
-        self.mac_label.setText('Auto-MAC disponível após selecionar modos.')
+        self.mac_label.setText('Matriz MAC na aba MAC, após selecionar modos.')
+        self.mac_page.set_modes([])
         self.update_markers([])
         self.summary.setText('Resultados não calculados ou desatualizados. Calcule com as batidas atualmente aceitas.')
         self.notes.setText('Formas relativas para estrutura linear e recíproca.\n'
@@ -550,9 +507,11 @@ class PostPanel(QWidget):
             self.view.mode_label = 'Selecione polos no diagrama'
             self.components.setRowCount(0)
             self.result_tabs.setCurrentIndex(1)
-        if 'auto_mac' in result:
-            matrix = np.asarray(result['auto_mac'])
-            self.mac_label.setText('Auto-MAC (linhas/colunas = modos):\n'+'\n'.join('  '.join(f'{v:.3f}' for v in row) for row in matrix))
+        self.mac_page.set_modes(result['modes'])
+        pairs = mac_pairs(self.mac_page.canvas.matrix, self.mac_page.threshold.value()) if result['modes'] else []
+        self.mac_label.setText('Matriz MAC na aba MAC.' if not pairs else
+                               f'Matriz MAC na aba MAC: {len(pairs)} par(es) de modos semelhantes (MAC ≥ '
+                               f'{self.mac_page.threshold.value():.2f}).')
         self.coherence.set_from_result(result)
         estimator = (result.get('treatment') or {}).get('estimator', 'H1')
         self.comparison_legend.setText(f'FRF azul: medida ({estimator}) · laranja: ajustada')

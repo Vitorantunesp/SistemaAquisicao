@@ -14,7 +14,7 @@ from ads1800_app.config import ExperimentConfig
 from ads1800_app.controller import AcquisitionController
 from ads1800_app.modal import ImpactCapture, ModalConfig, hit_spectra, windows
 from ads1800_app.modal_coherence import project_setup_record, spectrum_density
-from ads1800_app.modal_setup import SetupSettings, TwoHitStudy, two_hit_metrics
+from ads1800_app.modal_setup import SetupSettings, TwoHitStudy, two_hit_metrics, confirmation_capture, GrowingRecord
 from ads1800_app.ui.plots import DisplayBuffer
 from ads1800_app.ui.modal_style import modal_font
 from ads1800_app.ui.modal_setup_layout import build_setup_layout
@@ -37,6 +37,15 @@ class ModalSetupDialog(QDialog):
         self.live_rate = config.sample_rate
         self.last_time = None
         self.last_partial_check = 0
+        self.partial = GrowingRecord()
+        # Criteria edits are re-evaluated off the interface thread, once the
+        # user pauses (each spin-box step would otherwise reprocess all hits).
+        self.evaluation_timer = QTimer(self)
+        self.evaluation_timer.setSingleShot(True)
+        self.evaluation_timer.setInterval(300)
+        self.evaluation_timer.timeout.connect(self.run_evaluation)
+        self.evaluation_pending = False
+        self.evaluating = False
         self.old_simulator = {name: getattr(backend, name) for name in
                               ('impacts_enabled', 'period', 'impact_start') if hasattr(backend, name)}
         self.updating_windows = False
@@ -175,9 +184,7 @@ class ModalSetupDialog(QDialog):
             self.quality_label.setStyleSheet('color: #92400e;')
             self.noise_blocks, self.noise_count = [], 0
             result = self.study.recommendation.config
-            c = replace(result, duration=max(self.study.settings.observation_seconds, result.duration*1.25),
-                        force_window='Retangular', response_window='Retangular', exponential_end=1,
-                        rearm_noise_limits=())
+            c = replace(confirmation_capture(result, self.study.settings.observation_seconds), rearm_noise_limits=())
             self._start_stream(c, 'noise_second', lambda: self.status.setText('Primeira batida medida. Conferindo ruído na taxa final; aguarde o aviso para a próxima batida.'))
         except Exception as exc:
             self.fail(exc)
@@ -196,6 +203,7 @@ class ModalSetupDialog(QDialog):
         self.capture.arm(self.point.currentText())
         self.phase = 'second' if second else 'first'
         self.last_partial_check = 0
+        self.partial.reset()
         self.ready_announced = False
         if hasattr(self.backend, 'impacts_enabled'):
             self.backend.impacts_enabled = True
@@ -267,7 +275,7 @@ class ModalSetupDialog(QDialog):
                 count = len(self.capture.pending)
                 if count >= c.pre+round(.5*c.sample_rate) and count-self.last_partial_check >= round(.1*c.sample_rate):
                     self.last_partial_check = count
-                    partial = np.asarray(self.capture.pending)
+                    partial = self.partial.update(self.capture.pending)
                     profile = self.study.confirmation_noise if self.phase == 'second' else self.study.noise
                     metrics = two_hit_metrics(partial, c, profile, self.study.reference_sensor)
                     if metrics['settled'] and metrics['quiet_s'] >= max(.25, .05*metrics['decay_s']):
@@ -391,17 +399,50 @@ class ModalSetupDialog(QDialog):
                                 f'Força: {c.force_window}. Resposta: {c.response_window}.'+common)
 
     def quality_requirements_changed(self, *_):
-        if self.busy or self.window_error or not self.study or not self.study.recommendation or self.phase in ('changed', 'error'):
+        if self.window_error or not self.study or not self.study.recommendation or self.phase in ('changed', 'error'):
             return
-        self.study.coherence_threshold = self.coherence_threshold.value()
-        self.study.coherence_fraction = self.coherence_fraction.value()/100
-        self.study.evaluate_quality()
-        self.update_results()
-        self.redraw()
-        self.refresh()
+        self.schedule_evaluation()
+
+    def schedule_evaluation(self):
+        """Debounced: restarts while the user keeps changing a value."""
+        self.evaluation_pending = True
+        self.evaluation_timer.start()
+
+    def run_evaluation(self):
+        if not self.evaluation_pending or not self.study or not self.study.recommendation:
+            return
+        if self.busy or self.phase in ('analyzing', 'starting'):
+            self.evaluation_timer.start()  # try again once the current work ends
+            return
+        self.evaluation_pending = False
+        study = self.study
+        study.coherence_threshold = self.coherence_threshold.value()
+        study.coherence_fraction = self.coherence_fraction.value()/100
+        self.status.setText('Reavaliando as batidas com os novos critérios…')
+        self.evaluating = True
+
+        def evaluate():
+            try:
+                return study.evaluate_quality()
+            finally:
+                self.evaluating = False
+
+        def evaluated(_):
+            if self.study is not study:
+                return
+            self.update_results()
+            if study.confirmations:
+                self.status.setText('Configuração aprovada com os critérios atuais.' if study.validated else
+                                    'Configuração não aprovada: '+' '.join(study.confirmations[-1]['issues']))
+            else:
+                self.status.setText('Critérios atualizados.')
+            self.redraw()
+            self.refresh()
+        self._work(evaluate, evaluated)
 
     def window_controls_changed(self, *_):
-        if self.updating_windows or self.busy or not self.study or not self.study.recommendation or self.phase in ('changed', 'error'):
+        if self.updating_windows or (self.busy and not self.evaluating) or not self.study or not self.study.recommendation \
+                or self.phase in ('changed', 'error'):
             return
         try:
             c = replace(self.study.recommendation.config, force_window=self.force_window.currentText(),
@@ -411,13 +452,8 @@ class ModalSetupDialog(QDialog):
             self.window_error = False
             self.study.recommendation.config = c
             self.study.recommendation.metrics['windowing'] = dict(force=c.force_window, response=c.response_window)
-            self.study.coherence_threshold = self.coherence_threshold.value()
-            self.study.coherence_fraction = self.coherence_fraction.value()/100
-            self.study.evaluate_quality()
-            self.update_results()
-            if self.study.confirmations:
-                self.status.setText('Configuração aprovada com o janelamento atual.' if self.study.validated else
-                                    'Configuração não aprovada: '+' '.join(self.study.confirmations[-1]['issues']))
+            self.study.validated = False  # until the background re-evaluation confirms it
+            self.schedule_evaluation()
         except ValueError as exc:
             self.window_error = True
             self.study.validated = False
@@ -582,7 +618,8 @@ class ModalSetupDialog(QDialog):
                         self.hits, self.peak_tolerance, self.decay_tolerance):
             control.setEnabled(available and self.phase not in ('first', 'second', 'analyzing'))
         has_rec = bool(self.study and self.study.recommendation)
-        editable = available and self.phase in ('idle', 'monitor', 'finished', 'needs_restart')
+        # Criteria stay editable during their own background re-evaluation.
+        editable = (available or self.evaluating) and self.phase in ('idle', 'monitor', 'finished', 'needs_restart')
         for control in (self.coherence_threshold, self.coherence_fraction):
             control.setEnabled(editable)
         for control in (self.force_window, self.response_window):

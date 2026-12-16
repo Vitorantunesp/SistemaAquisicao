@@ -412,6 +412,48 @@ class CalibrationStudy:
                                                indent=2, allow_nan=False), encoding='utf-8')
 
 
+def confirmation_capture(c, observation_seconds):
+    """How verification hits are recorded around the proposed block ``c``.
+
+    Longer than the block, so an inconsistent decay stays measurable, and
+    with extra pretrigger: the proposed trigger is 50% of the weakest hit and
+    drops when a weaker hit joins, moving the crossing of hits already
+    recorded a few samples earlier on the rising edge. Without margin they
+    could no longer be cut to the final block.
+    """
+    margin = math.ceil(max(.01, .5*c.pretrigger)*c.sample_rate)/c.sample_rate
+    return replace(c, duration=max(observation_seconds, 1.25*c.duration)+margin, pretrigger=c.pretrigger+margin,
+                   response_window='Retangular', exponential_end=1, force_window='Retangular')
+
+
+class GrowingRecord:
+    """Array view of a capture that is still being recorded, converted incrementally.
+
+    Re-converting the whole pending list at every check is quadratic in the
+    record length and froze the interface on long, fast records.
+    """
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.buffer = None
+        self.count = 0
+
+    def update(self, rows):
+        new = rows[self.count:]
+        if new:
+            block = np.asarray(new, float)
+            if self.buffer is None:
+                self.buffer = np.empty((max(1024, 2*len(block)), block.shape[1]))
+            elif self.count+len(block) > len(self.buffer):
+                grown = np.empty((max(2*len(self.buffer), self.count+len(block)), self.buffer.shape[1]))
+                grown[:self.count] = self.buffer[:self.count]
+                self.buffer = grown
+            self.buffer[self.count:self.count+len(block)] = block
+            self.count += len(block)
+        return self.buffer[:self.count] if self.buffer is not None else np.empty((0, 0))
+
+
 def two_hit_metrics(data, config, profile, sensor=0):
     """Measure contact and natural decay; quiet observation is not block padding."""
     values = np.asarray(data, float)
@@ -577,11 +619,7 @@ class TwoHitStudy(CalibrationStudy):
     def confirmation_config(self):
         if not self.recommendation or self.recommendation.blockers or not self.confirmation_noise:
             raise ValueError('Aguarde uma primeira batida válida e o ruído na taxa final.')
-        c = self.recommendation.config
-        # Observe beyond the proposed block so an inconsistent second decay
-        # remains measurable rather than silently truncated.
-        return replace(c, duration=max(self.settings.observation_seconds, 1.25*c.duration),
-                       response_window='Retangular', exponential_end=1, force_window='Retangular')
+        return confirmation_capture(self.recommendation.config, self.settings.observation_seconds)
 
     def reset_confirmation(self):
         records = list(self.confirmations)

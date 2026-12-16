@@ -68,4 +68,31 @@ class ReportTests(unittest.TestCase):
             self.assertIn('A2 ← P3', text)
             self.assertIn('Z real (saída)', text)
             self.assertIn('Todos os acelerômetros', text)
-            self.assertEqual(text.count('<svg'), 4)  # geometry, coherence, two modes
+            # geometry, MAC, stabilization (sdypy-EMA), coherence, mean FRF + coherence, two modes
+            self.assertEqual(text.count('<svg'), 7)
+            for content in ('Matriz MAC', 'Diagrama de estabilização', 'MPC', 'MPD', 'Média das', 'Batidas por ponto'):
+                self.assertIn(content, text)
+            numbers = [int(part.split('.')[0]) for part in text.split('<h2>')[1:]]
+            self.assertEqual(numbers, list(range(1, len(numbers)+1)))  # numbered without gaps
+
+
+class FullReportTests(unittest.TestCase):
+    def test_history_statistics_through_isolated_runner(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).parent))
+        from test_modal_post import raw_session
+        from ads1800_app.modal_post import prepare_data, fit_modes
+        from ads1800_app.modal_report_runner import generate_report_isolated
+        with tempfile.TemporaryDirectory() as folder:
+            session = raw_session(folder)
+            session.update_processing(force_window='Tukey adaptativa', force_width=.02)
+            session.delete([session.records[-1]])
+            session.set_status([session.records[0]], 'desabilitada')
+            settings = PostSettings(fmin=20, fmax=115, min_hits=1)
+            result = fit_modes(prepare_data(session, settings), settings, [40, 85])
+            path = generate_report_isolated(session, result, Path(folder)/'completo.html')
+            text = path.read_text(encoding='utf-8')
+            for content in ('Histórico de tratamento e exclusões', 'Força → Tukey adaptativa', 'excluída(s)',
+                            'Batidas por ponto', 'Desabilitadas', 'Matriz MAC', 'MPC'):
+                self.assertIn(content, text)
+            self.assertNotIn('Diagrama de estabilização', text)  # own engine: no LSCF diagram
