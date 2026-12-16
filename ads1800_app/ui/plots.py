@@ -108,7 +108,16 @@ class ChannelCanvas(QWidget):
         self.wrap_period = None  # e.g. 360 for principal phase in degrees
         self.log_x = False  # logarithmic horizontal axis (positive x only)
         self.overlays = []  # extra curves on the same x: [(values, color)], drawn beneath the main one
+        self.overlays_above = False  # draw overlays over the main curve instead
         self.y_log_labels = False  # values are log10: ticks per decade, labels and readout as 10**value
+        # Horizontal zoom (opt-in): wheel zooms around the cursor, drag pans,
+        # double click restores. full_x_range/base_y_range come from the owner.
+        self.zoomable_x = False
+        self.zoom_range = None
+        self.full_x_range = None
+        self.base_y_range = None
+        self.zoom_listeners = []
+        self._drag = None
         self.empty_message = 'Aguardando amostras...'
         self.setMouseTracking(True)
 
@@ -166,7 +175,91 @@ class ChannelCanvas(QWidget):
     def y_text(self, value):
         return f'{10**value:.3g}' if self.y_log_labels else f'{value:.4g}'
 
+    # Horizontal zoom ------------------------------------------------------
+    def set_full_view(self, x_range, y_range):
+        """Owner's full ranges; an active zoom is kept and clamped to them."""
+        self.full_x_range, self.base_y_range = tuple(x_range), tuple(y_range)
+        self.apply_zoom()
+
+    def apply_zoom(self):
+        if self.full_x_range is None:
+            return
+        if self.zoom_range is None:
+            self.x_range, self.y_range = self.full_x_range, self.base_y_range
+            return
+        lo, hi = self.full_x_range
+        a, b = self.zoom_range
+        width = min(b-a, hi-lo)
+        a = min(max(a, lo), hi-width)
+        self.zoom_range = (a, a+width)
+        if width >= (hi-lo)*(1-1e-9):
+            self.zoom_range = None
+            self.x_range, self.y_range = self.full_x_range, self.base_y_range
+            return
+        self.x_range = self.zoom_range
+        # Vertical scale follows what is visible.
+        visible = (np.asarray(self.times) >= a) & (np.asarray(self.times) <= a+width)
+        curves = [np.asarray(self.values)]+[np.asarray(v, float) for v, _ in self.overlays if len(v) == len(self.times)]
+        values = np.concatenate([c[visible] for c in curves]) if len(self.times) else np.array([])
+        values = values[np.isfinite(values)]
+        if len(values):
+            low, high = float(values.min()), float(values.max())
+            margin = max((high-low)*.08, abs(high)*.05, 1e-12)
+            self.y_range = (low-margin, high+margin)
+
+    def zoomed(self):
+        return self.zoom_range is not None
+
+    def set_zoom(self, zoom_range, notify=True):
+        self.zoom_range = None if zoom_range is None else tuple(zoom_range)
+        self.apply_zoom()
+        self.update()
+        if notify:
+            for listener in self.zoom_listeners:
+                listener(self.zoom_range)
+
+    def reset_zoom(self):
+        self.set_zoom(None)
+
+    def wheelEvent(self, event):
+        if not self.zoomable_x or self.full_x_range is None or not len(self.times):
+            return super().wheelEvent(event)
+        rect = self.plot_rect()
+        steps = event.angleDelta().y()/120
+        if not steps:
+            return
+        center = self.px_to_x(min(max(event.position().x(), rect.left()), rect.right()), rect)
+        a, b = self.x_range
+        factor = .8**steps
+        lo, hi = self.full_x_range
+        width = max((b-a)*factor, 5*float(np.median(np.diff(self.times))) if len(self.times) > 1 else 1e-9)
+        if width >= hi-lo:
+            return self.set_zoom(None)
+        fraction = (center-a)/(b-a) if b > a else .5
+        start = center-fraction*width
+        self.set_zoom((start, start+width))
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if self.zoomable_x and self.zoomed() and event.button() == Qt.MouseButton.LeftButton:
+            self._drag = (event.position().x(), self.zoom_range)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self.zoomable_x:
+            self.reset_zoom()
+        super().mouseDoubleClickEvent(event)
+
     def mouseMoveEvent(self, event):
+        if self._drag is not None:
+            start, (a, b) = self._drag
+            shift = (event.position().x()-start)/self.plot_rect().width()*(b-a)
+            self.set_zoom((a-shift, b-shift))
+            return
         rect = self.plot_rect()
         if rect.contains(event.position()) and len(self.times):
             x = self.px_to_x(event.position().x(), rect)
@@ -242,10 +335,14 @@ class ChannelCanvas(QWidget):
         self.paint_signal_region(painter)
         painter.restore()
         painter.setClipRect(rect)
-        for values, color in self.overlays:
-            if len(values) == len(self.times):
-                self.paint_curve(painter, rect, np.asarray(values, float), color)
+        overlays = [(np.asarray(v, float), color) for v, color in self.overlays if len(v) == len(self.times)]
+        if not self.overlays_above:
+            for values, color in overlays:
+                self.paint_curve(painter, rect, values, color)
         self.paint_curve(painter, rect, self.values, self.color)
+        if self.overlays_above:
+            for values, color in overlays:
+                self.paint_curve(painter, rect, values, color, width=1.2)
         self.paint_frequency_markers(painter)
 
     def paint_curve(self, painter, rect, values, color, style=Qt.PenStyle.SolidLine, width=1.4):
@@ -255,7 +352,14 @@ class ChannelCanvas(QWidget):
         painter.setPen(QPen(QColor(color), width, style))
         points = QPolygonF()
         previous = None
-        for i in envelope_indices(values, max(1, int(rect.width()))):
+        # Only the visible samples are reduced to the pixel envelope, so a deep
+        # zoom keeps every sample instead of a coarse full-record envelope.
+        times = np.asarray(self.times)
+        lo, hi = 0, len(values)
+        if len(times) == len(values) and len(times) > 2 and times[-1] >= times[0]:
+            lo = max(0, int(np.searchsorted(times, self.x_range[0]))-1)
+            hi = min(len(values), int(np.searchsorted(times, self.x_range[1], side='right'))+1)
+        for i in lo+envelope_indices(values[lo:hi], max(1, int(rect.width()))):
             if logarithmic and self.times[i] <= 0:
                 continue  # zero frequency has no position on a log axis
             # A wrapped phase (±180°) splits the curve instead of a vertical segment.

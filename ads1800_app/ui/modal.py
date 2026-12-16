@@ -21,7 +21,7 @@ from ads1800_app.backends.modal_simulator import ModalSimulatorBackend
 from ads1800_app.config import ADS1800_SAMPLE_RATES, ExperimentConfig
 from ads1800_app.controller import AcquisitionController
 from ads1800_app.modal import (ModalConfig, ImpactCapture, ModalSession, ensemble, processed_signals,
-                               acceleration_psd, reliable_phase_bins)
+                               acceleration_psd, reliable_phase_bins, hit_spectra)
 from ads1800_app.monitor_signal import StreamingBandpass
 from ads1800_app.ui.plots import ChannelCanvas, DisplayBuffer
 from ads1800_app.ui.modal_post import PostPanel
@@ -37,6 +37,7 @@ from ads1800_app.ui.modal_review import (build_history_actions, configure_proces
                                          refresh_actions)
 
 OVERLAY_COLORS = {'H2': '#ea580c', 'Hv': '#0891b2'}  # H1 is the canvas green
+WINDOWED_COLOR = '#ea580c'
 
 
 def normalized_percent(freq, amplitude, maximum_frequency=None):
@@ -278,6 +279,7 @@ class ModalApp(QMainWindow):
         for combo in self.axis_y.values():
             combo.currentIndexChanged.connect(self.change_frf_view)
         self.magnitude_scale = self.axis_y['frf']
+        self.zoom_buttons = {}
         self.force_normalized = QCheckBox('Normalizada (%)')
         self.force_normalized.setToolTip('Exibe a FFT da força em % do maior valor na faixa mostrada (100% = máximo). '
                                          'Apenas visualização: cálculos, FRFs e arquivos usam a força em N.')
@@ -291,13 +293,27 @@ class ModalApp(QMainWindow):
             box = QVBoxLayout(panel)
             box.setContentsMargins(0, 0, 0, 0)
             self.plot_labels[key] = QLabel(label)
-            box.addLayout(plot_header(self.plot_labels[key], self.axis_y.get(key), self.axis_x.get(key),
-                                      self.force_normalized if key == 'fft_force' else None))
+            extra = self.force_normalized if key == 'fft_force' else None
+            if key in ('force', 'acceleration'):
+                extra = QPushButton('Restaurar zoom')
+                extra.setToolTip('Volta a mostrar o registro inteiro (também: duplo clique no gráfico).')
+                extra.setEnabled(False)
+                extra.clicked.connect(lambda: self.plots['force'].reset_zoom())
+                self.zoom_buttons[key] = extra
+            box.addLayout(plot_header(self.plot_labels[key], self.axis_y.get(key), self.axis_x.get(key), extra))
             canvas = ChannelCanvas('#2563eb' if index % 2 == 0 else '#16a34a')
             canvas.x_label = 'Tempo [s]' if key in ('force', 'acceleration') else 'Frequência [Hz]'
+            if key in ('force', 'acceleration'):
+                canvas.zoomable_x = True
+                canvas.overlays_above = True  # the windowed signal stays visible where both coincide
+                canvas.setToolTip('Roda do mouse: zoom no tempo · arrastar: deslocar · duplo clique: registro inteiro')
             canvas.setMinimumSize(260, 140)
             box.addWidget(canvas)
             self.plots[key] = canvas
+            if key == 'acceleration':
+                # Force and acceleration share the time axis: zoom one, zoom both.
+                for one, other in (('force', 'acceleration'), ('acceleration', 'force')):
+                    self.plots[one].zoom_listeners.append(lambda zoom, other=other: self.zoom_linked(other, zoom))
             plots.addWidget(panel, index//2, index % 2)
         self.quality = QLabel('Qualidade: aguardando batida.\nClique em uma captura para rever seus sinais.')
         self.quality.setWordWrap(True)
@@ -724,8 +740,14 @@ class ModalApp(QMainWindow):
         self.capture.cancel()
         self.work(self.controller.stop, lambda _: self.status.setText('Aquisição encerrada. Resultados salvos; capturas pendentes ainda podem ser revisadas.'))
 
-    def plot(self, key, x, y, fixed=None, overlay=None):
-        """``overlay``: extra curves on the same x, as [(values, color)]."""
+    def zoom_linked(self, key, zoom):
+        self.plots[key].set_zoom(zoom, notify=False)
+        for button in self.zoom_buttons.values():
+            button.setEnabled(zoom is not None)
+
+    def plot(self, key, x, y, fixed=None, overlay=None, live=False):
+        """``overlay``: extra curves on the same x, as [(values, color)].
+        ``live``: rolling display while armed; the time zoom applies to saved hits only."""
         canvas = self.plots[key]
         x, y = np.asarray(x), np.asarray(y)
         overlay = [(np.asarray(v, float), color) for v, color in (overlay or [])]
@@ -762,6 +784,11 @@ class ModalApp(QMainWindow):
             low, high = float(valid.min()), float(valid.max())
             margin = max((high-low)*.08, abs(high)*.01, 1e-12)
             canvas.y_range = (low-margin, high+margin)
+        if canvas.zoomable_x:
+            if live:
+                canvas.full_x_range = None  # keep the zoom for the next hit, show the live window whole
+            else:
+                canvas.set_full_view(canvas.x_range, canvas.y_range)
         canvas.update()
 
     def show_hit(self, record):
@@ -770,9 +797,16 @@ class ModalApp(QMainWindow):
         with np.load(self.session.directory/record['file']) as d:
             t = (np.arange(c.n)-c.pre)/c.sample_rate
             raw_a = d['acceleration_m_s2'] if sensor == 0 else d['accelerations_m_s2'][:, sensor]
-            force, acceleration = processed_signals(c, d['force_N'], raw_a) if c.bandpass_enabled else (d['force_N'], raw_a)
-            self.plot('force', t, force)
-            self.plot('acceleration', t, acceleration)
+            # Original = the signal the window receives (baseline removed, band-pass
+            # if enabled); windowed = exactly what goes into the FFT. Display only.
+            force, acceleration = processed_signals(c, d['force_N'], raw_a)
+            _, _, windowed_force, windowed_acceleration = hit_spectra(c.for_sensor(sensor), d['force_N'], raw_a)
+            self.plot('force', t, force, overlay=[(windowed_force, WINDOWED_COLOR)])
+            self.plot('acceleration', t, acceleration, overlay=[(windowed_acceleration, WINDOWED_COLOR)])
+            filtered = ', filtrado' if c.bandpass_enabled else ''
+            for key, name, unit in (('force', 'Força', 'N'), ('acceleration', 'Aceleração', 'm/s²')):
+                self.plot_labels[key].setText(f'{name} [{unit}] — <span style="color:#2563eb">original{filtered}</span> · '
+                                              f'<span style="color:{WINDOWED_COLOR}">janelada</span>')
             freq = np.fft.rfftfreq(c.n, 1/c.sample_rate)
             for key, spectrum in [('fft_force', d['F']), ('fft_acceleration', d['A'] if sensor == 0 else d['responses_A'][sensor])]:
                 amplitude = abs(spectrum)/c.n
@@ -968,8 +1002,10 @@ class ModalApp(QMainWindow):
         if self.capture and self.capture.armed:
             times, values = self.live.snapshot()
             if len(times):
-                self.plot('force', times-times[-1], values[0])
-                self.plot('acceleration', times-times[-1], values[1+max(0, self.sensor.currentIndex())])
+                self.plot('force', times-times[-1], values[0], live=True)
+                self.plot('acceleration', times-times[-1], values[1+max(0, self.sensor.currentIndex())], live=True)
+                self.plot_labels['force'].setText('Força [N] × tempo [s] — ao vivo')
+                self.plot_labels['acceleration'].setText('Aceleração [m/s²] × tempo [s] — ao vivo')
         self.refresh()
 
     def refresh(self):

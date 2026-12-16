@@ -9,15 +9,18 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLa
     QDoubleSpinBox, QSpinBox, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QComboBox, QSplitter, QSlider, QTabWidget, QFileDialog, QGroupBox, QCheckBox, QMessageBox)
 
-from ads1800_app.modal_post import PostSettings, StabilitySettings, prepare_data, fit_modes, export_results
+from ads1800_app.modal_post import (PostSettings, StabilitySettings, prepare_data, fit_modes, export_results,
+                                    average_frf_magnitude)
 from ads1800_app.modal import FORCE_WINDOWS, RESPONSE_WINDOWS
 from ads1800_app.modal_ema import identify_ema, reconstruct_ema
 from ads1800_app.ui.stabilization import StabilizationCanvas
 from ads1800_app.ui.modal_coherence_view import CoherencePage
 from ads1800_app.ui.plots import ChannelCanvas, envelope_indices
-from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, shows_magnitude
+from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, shows_magnitude, magnitude_values
 from ads1800_app.ui.axis_controls import axis_combo, frequency_combo, plot_header
 from ads1800_app.frf_phase import PHASE_COHERENCE_MIN, reliable_bins
+
+AVERAGE_ITEM = 'Média de todos os pontos'
 
 
 class Comparison(ChannelCanvas):
@@ -528,6 +531,8 @@ class PostPanel(QWidget):
                 self.table.setItem(row, col, QTableWidgetItem(value))
         self.point.clear()
         self.point.addItems(result['point_ids'])
+        if len(result['point_ids']) > 1:
+            self.point.addItem(AVERAGE_ITEM)
         error = max([v for v in result['relative_fit_error'].values() if v is not None], default=0)
         self.summary.setText(f"{result.get('identification', 'MISO')} · {len(result['modes'])} modos estimados · erro máximo da FRF: {error:.1%} · "
                                f"resolução: {result['frequency_resolution_hz']:.4g} Hz · exponencial considerada no ajuste.")
@@ -577,6 +582,9 @@ class PostPanel(QWidget):
     def show_comparison(self, *_):
         if self.result is None or self.point.currentIndex() < 0:
             return
+        if self.point.currentIndex() == len(self.result['point_ids']):  # last item: the mean
+            return self.show_average()
+        self.frf_view.setEnabled(True)
         i = self.point.currentIndex()
         r = self.result
         maximum = r['settings']['fmax']
@@ -610,6 +618,55 @@ class PostPanel(QWidget):
             canvas.update()
         error = r['relative_fit_error'][self.point.currentText()]
         self.error_label.setText('Acelerância [(m/s²)/N] × Hz · erro complexo: '+(f'{error:.2%}' if error is not None else 'sem reconstrução'))
+
+    def comparison_band(self):
+        r = self.result
+        maximum = r['settings']['fmax']
+        treatment = r.get('treatment') or {'bandpass_enabled': self.session.config.bandpass_enabled,
+                                            'high_cut_hz': self.session.config.high_cut}
+        if treatment['bandpass_enabled']:
+            maximum = min(maximum, treatment['high_cut_hz'])
+        return r['settings']['fmin'], maximum
+
+    def show_average(self):
+        """Mean |H| of every FRF (measured and fitted) and the mean coherence."""
+        r = self.result
+        fmin, maximum = self.comparison_band()
+        mask = (r['frequency'] >= fmin) & (r['frequency'] <= maximum)
+        x = r['frequency'][mask]
+        scale = self.magnitude_scale.currentText()
+        measured, count = average_frf_magnitude(r['measured'][:, mask])
+        fitted, _ = average_frf_magnitude(r['fitted'][:, mask])
+        self.frf_view.setEnabled(False)  # the mean is a magnitude: no phase or real/imaginary view
+        self.magnitude_scale.setEnabled(True)
+        y, label = magnitude_values(measured, scale)
+        fit, _ = magnitude_values(fitted, scale)
+        n = len(r['point_ids'])
+        curves = [(y, fit, f'Média de |H| de {n} FRFs — {label}', None)]
+        coherence = r.get('coherence')
+        if coherence is not None:
+            from ads1800_app.modal_post import coherence_summary
+            _, mean_coherence = coherence_summary(r['frequency'], coherence, r['point_ids'], [0]*n, fmin, maximum,
+                                                  r['settings'].get('min_coherence', .9))
+            curves.append((mean_coherence[mask], np.full(len(x), np.nan), 'Coerência média das FRFs', (0, 1.02)))
+        else:
+            curves.append((np.full(len(x), np.nan), np.full(len(x), np.nan), 'Coerência indisponível', (0, 1.02)))
+        for canvas, title, (values, model, text, fixed), x_scale in zip(
+                (self.comparison, self.comparison_secondary), self.comparison_labels, curves, self.comparison_x):
+            title.setText(text)
+            canvas.wrap_period = None
+            canvas.times, canvas.values, canvas.model = x, values, model
+            canvas.x_range = (fmin, maximum)
+            canvas.log_x = x_scale.currentText() == 'Log'
+            valid = np.r_[values[np.isfinite(values)], model[np.isfinite(model)]]
+            low, high = (float(valid.min()), float(valid.max())) if len(valid) else (0, 1)
+            margin = max((high-low)*.08, abs(high)*.01, 1e-12)
+            canvas.y_range = fixed or (low-margin, high+margin)
+            canvas.update()
+        errors = [v for v in r['relative_fit_error'].values() if v is not None]
+        partial = ' · alguns bins sem todas as FRFs' if np.any((count > 0) & (count < n)) else ''
+        self.error_label.setText('Média dos módulos (indicador de modos; não é uma FRF física) · erro complexo médio: '
+                                 + (f'{np.mean(errors):.2%}' if errors else 'sem reconstrução') + partial)
 
     def set_amplitude(self, value):
         self.view.amplitude = value/100

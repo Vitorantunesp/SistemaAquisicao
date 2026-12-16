@@ -226,6 +226,33 @@ em antirressonâncias e em faixas em que a resposta é só ruído, onde a H2 cre
   não muda. A escolha fica registrada em `treatment.estimator` no resultado e no relatório.
   Com H2, os alertas lembram de comparar com a H1.
 
+### Força e aceleração no tempo: original, janelada e zoom
+
+Ao revisar uma batida, os gráficos de força e de aceleração no tempo mostram dois sinais
+ao mesmo tempo:
+
+- **original** (azul): o sinal que a janela recebe, com a linha de base do pré-trigger
+  removida e o passa-banda aplicado quando ativado;
+- **janelada** (laranja, desenhada por cima): o mesmo sinal multiplicado pela janela, ou
+  seja, exatamente o que entra na FFT, nas FRFs e na coerência. Na força, isso é a janela
+  de força (Força, Tukey adaptativa…) vezes a exponencial comum, quando usada. Na aceleração,
+  é a janela da resposta.
+
+Onde as curvas coincidem, a janela vale 1. A diferença mostra o que a janela remove ou
+atenua: o decaimento sob a exponencial, ou a força de sinal oposto fora do contato com a
+Tukey adaptativa. Durante a espera do trigger, os gráficos mostram o sinal ao vivo, sem a
+curva janelada.
+
+**Zoom no tempo** (força e aceleração):
+- a roda do mouse aproxima ou afasta em torno do cursor;
+- arrastar com o botão esquerdo desloca o trecho;
+- **duplo clique** ou **Restaurar zoom** volta ao registro inteiro.
+
+O zoom é sincronizado entre força e aceleração (mesmo trecho de tempo). O eixo vertical se
+ajusta ao trecho visível, e todas as amostras do trecho são desenhadas. O zoom é mantido ao
+trocar de batida e não é afetado pela exibição ao vivo. É apenas visualização: nenhum
+cálculo ou arquivo muda.
+
 ### Escalas dos gráficos
 
 Cada gráfico espectral tem seus próprios seletores de escala no cabeçalho
@@ -417,6 +444,24 @@ Na aba **3. Pós-processamento modal**, após parar a aquisição ou abrir um en
 Mudar configurações ou a aceitação de uma captura invalida o resultado exibido.
 Os relatórios já exportados são snapshots das capturas listadas no próprio relatório.
 Não é necessário conectar ao ADS para pós-processar um ensaio salvo.
+
+### Média das FRFs de todos os pontos
+
+No seletor de ponto da comparação FRF medida × ajustada, o último item, **Média de todos os
+pontos** (presente quando há mais de uma FRF), mostra:
+
+- no gráfico superior, a **média dos módulos** |H| de todas as FRFs do resultado (medida, contínua;
+  ajustada, tracejada), em escala linear ou dB e com frequência linear ou log;
+- no inferior, a **coerência média** das FRFs.
+
+A média é calculada bin a bin, ignorando bins sem valor em alguma FRF (o rodapé avisa quando
+isso acontece). É a média dos **módulos**, não a média complexa. FRFs de pontos em lados opostos
+de uma linha nodal têm sinais opostos, e a média complexa cancelaria esses modos; a média dos
+módulos mostra todos os modos como picos. Por isso ela serve como **indicador de modos**, para
+conferir se nenhum pico ficou sem modo identificado, e **não é uma FRF física**: não tem fase,
+e a visualização de fase ou de partes real/imaginária fica desativada nesse item. O rodapé
+mostra o erro complexo médio do ajuste entre as FRFs. Com MIMO, entram todos os pares
+acelerômetro ← ponto. É apenas exibição: o ajuste e os arquivos não mudam.
 
 ### Análise das coerências
 

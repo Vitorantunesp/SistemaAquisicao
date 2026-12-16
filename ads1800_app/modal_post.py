@@ -483,3 +483,18 @@ def export_coherence(path, frequency, coherence, names):
     header = 'Hz;'+';'.join(f'coerencia_{name}' for name in names)
     np.savetxt(path, np.column_stack([frequency, *np.atleast_2d(coherence)]), delimiter=';',
                header=header, comments='', encoding='utf-8')
+
+
+def average_frf_magnitude(frfs):
+    """Mean |H| over all FRFs, bin by bin (NaN bins ignored), and how many FRFs entered each bin.
+
+    Magnitudes, not complex values: FRFs on opposite sides of a nodal line have
+    opposite signs and a complex mean would cancel those modes. The mean
+    magnitude shows every mode as a peak (an indicator, not a physical FRF).
+    """
+    magnitude = np.abs(np.atleast_2d(np.asarray(frfs, complex)))
+    finite = np.isfinite(magnitude)
+    count = finite.sum(axis=0)
+    with np.errstate(invalid='ignore'):
+        mean = np.where(count > 0, np.where(finite, magnitude, 0).sum(axis=0)/np.maximum(count, 1), np.nan)
+    return mean, count
