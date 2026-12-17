@@ -42,6 +42,7 @@ class ModeView(QWidget):
         self.show_sensors = True
         self.show_sensor_labels = False
         self.show_mesh = True
+        self.excluded = set()  # points left out of the post-processing
         self.reset_view(update=False)
         self._drag = None
         self.timer = QTimer(self)
@@ -130,7 +131,12 @@ class ModeView(QWidget):
         for name, point, depth, value, is_measured in sorted(points, key=lambda item: item[2]):
             x, y = next((px, py) for n, px, py in c.points if n == name)
             base = project(x, y)[0]
-            if is_measured:
+            if name in self.excluded:
+                # Left out by the user: a light cross, no displacement.
+                p.setPen(QPen(QColor('#94a3b8'), 1.5))
+                p.drawLine(point+QPointF(-4, -4), point+QPointF(4, 4))
+                p.drawLine(point+QPointF(-4, 4), point+QPointF(4, -4))
+            elif is_measured:
                 p.setPen(QPen(QColor('#94a3b8'), 1, Qt.PenStyle.DotLine))
                 p.drawLine(base, point)
                 p.setPen(QPen(QColor('#334155'), 1))
@@ -142,7 +148,8 @@ class ModeView(QWidget):
                 p.drawEllipse(point, 4, 4)
             if self.show_point_labels:
                 p.setPen(QColor('#475569'))
-                p.drawText(point+QPointF(7, -7), name if is_measured else f'{name} (sem estimativa)')
+                p.drawText(point+QPointF(7, -7), name if is_measured else
+                           f'{name} (excluído)' if name in self.excluded else f'{name} (sem estimativa)')
         if self.show_sensors:
             for sensor in c.sensors:
                 a = project(*sensor['position'])[0]
@@ -225,7 +232,7 @@ class ModeView(QWidget):
         if best:
             _, name, is_measured = best
             text = (f"{name}: {self.shape[name]:+.3g} (real)" + (f", {self.shape_imag.get(name, 0):+.3g} (imag.)" if self.shape_imag else '')
-                    if is_measured else f'{name}: sem estimativa')
+                    if is_measured else f'{name}: excluído pelo usuário' if name in self.excluded else f'{name}: sem estimativa')
             QToolTip.showText(event.globalPosition().toPoint(), text, self)
         else:
             QToolTip.hideText()

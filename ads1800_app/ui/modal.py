@@ -5,7 +5,6 @@ from pathlib import Path
 import json
 import queue
 import sys
-import threading
 import uuid
 
 import numpy as np
@@ -20,15 +19,17 @@ from ads1800_app.backends.lynx import LynxBackend
 from ads1800_app.backends.modal_simulator import ModalSimulatorBackend
 from ads1800_app.config import ADS1800_SAMPLE_RATES, ExperimentConfig
 from ads1800_app.controller import AcquisitionController
-from ads1800_app.modal import (ModalConfig, ImpactCapture, ModalSession, ensemble, processed_signals,
-                               acceleration_psd, reliable_phase_bins, hit_spectra)
+from ads1800_app.modal import (ModalConfig, ImpactCapture, ModalSession, frf_estimates, processed_signals,
+                               acceleration_psd, reliable_phase_bins, windows)
 from ads1800_app.monitor_signal import StreamingBandpass
+from ads1800_app.ui.workers import device_shutdown, drain, start_worker
 from ads1800_app.ui.plots import ChannelCanvas, link_zoom, DisplayBuffer
 from ads1800_app.ui.modal_post import PostPanel
 from ads1800_app.ui.frf_view import FRF_VIEWS, MAGNITUDE_SCALES, frf_components, log10_positive
 from ads1800_app.ui.axis_controls import Y_LOG_SCALES, axis_combo, frequency_combo, plot_header
 from ads1800_app.ui.modal_sensors import SensorTable
 from ads1800_app.ui.modal_setup import ModalSetupDialog
+from ads1800_app.modal_setup import load_configuration, save_configuration
 from ads1800_app.ui.modal_navigation import ModalNavigation
 from ads1800_app.ui.modal_configuration import build_settings, populate_channel_info
 from ads1800_app.ui.modal_style import modal_font
@@ -102,6 +103,7 @@ class ModalApp(QMainWindow):
         self.pending = None
         self.setup_study = None
         self.setup_form_signature = None
+        self.loaded_values = None  # (form signature, values) of the last loaded file
         self.ready_announced = False
         self.channels = []
         self.busy = False
@@ -170,6 +172,7 @@ class ModalApp(QMainWindow):
             study = dialog.study
             c = study.recommendation.config
             self.clear_setup()
+            self.loaded_values = None
             for key, widget in self.fields.items():
                 if isinstance(widget, QComboBox):
                     widget.setCurrentText(getattr(c, key))
@@ -353,12 +356,7 @@ class ModalApp(QMainWindow):
     def work(self, action, done):
         self.busy = True
         self.refresh()
-        def worker():
-            try:
-                self.events.put(('done', done, action()))
-            except Exception as exc:
-                self.events.put(('error', exc))
-        threading.Thread(target=worker, daemon=True).start()
+        start_worker(self.events, action, done)
 
     def connect_device(self):
         if self.backend:
@@ -436,6 +434,11 @@ class ModalApp(QMainWindow):
             confirmed = ModalConfig.from_dict(json.loads(json.dumps(asdict(self.setup_study.recommendation.config))))
             c = replace(c, **{key: getattr(confirmed, key) for key in SETUP_KEYS})
             c.validate()
+        elif not for_setup and self.loaded_values and self.setup_signature(c) == self.loaded_values[0]:
+            # A loaded file keeps its exact values, including those without a
+            # field (rest limits, trigger offset, band...), while the form is unchanged.
+            c = replace(c, **self.loaded_values[1])
+            c.validate()
         return c
 
     def preview_geometry(self):
@@ -448,9 +451,13 @@ class ModalApp(QMainWindow):
     def save_config(self):
         try:
             c = self.read_config()
+            study = self.setup_study if self.setup_study and self.setup_study.matches(c, SETUP_KEYS) else None
             path, _ = QFileDialog.getSaveFileName(self, 'Salvar configuração modal', 'modal.json', 'JSON (*.json)')
             if path:
-                Path(path).write_text(json.dumps(asdict(c), ensure_ascii=False, indent=2), encoding='utf-8')
+                folder = save_configuration(path, c, study)
+                self.setup_status.setText(
+                    f'Configuração salva com o resultado do assistente (sinais em {folder.name}).' if folder else
+                    'Configuração salva (sem resultado do assistente: configuração manual).')
         except Exception as exc:
             self.error(exc)
 
@@ -464,9 +471,9 @@ class ModalApp(QMainWindow):
         if not path:
             return
         try:
-            c = ModalConfig.from_dict(json.loads(Path(path).read_text(encoding='utf-8')))
-            c.validate()
+            c, saved, warning = load_configuration(path)
             self.clear_setup()
+            self.loaded_values = None
             if any(s['channel'] not in [ch.number for ch in self.channels] for s in c.sensors):
                 raise ValueError('Canal de acelerômetro não disponível neste equipamento.')
             if self.rate.findText(f'{c.sample_rate:g}') < 0:
@@ -490,6 +497,20 @@ class ModalApp(QMainWindow):
             for combo, channel in [(self.force_channel, c.force_channel), (self.response_channel, c.response_channel)]:
                 if combo.findData(channel) >= 0:
                     combo.setCurrentIndex(combo.findData(channel))
+            signature = self.setup_signature(self.read_config(True))
+            self.loaded_values = (signature, {key: getattr(c, key) for key in SETUP_KEYS})
+            if saved and saved.matches(c, SETUP_KEYS):
+                self.setup_study, self.setup_form_signature = saved, signature
+                when = (saved.saved_at or '')[:16].replace('T', ' ')
+                self.setup_status.setText(f'Configuração confirmada pelo assistente{" em "+when if when else ""} '
+                                          '(carregada de arquivo). Será registrada no próximo ensaio; '
+                                          'alterar parâmetros de aquisição volta para configuração manual.')
+            elif saved or warning:
+                self.setup_status.setText((warning or 'Resultado do assistente não corresponde aos parâmetros do arquivo.')
+                                          + ' Configuração manual com os valores do arquivo.')
+            else:
+                self.setup_status.setText('Configuração carregada (manual), com todos os valores do arquivo.')
+            self.update_block_summary()
             self.preview_geometry()
         except Exception as exc:
             self.error(exc)
@@ -509,10 +530,25 @@ class ModalApp(QMainWindow):
         from ads1800_app.ui.modal_import import import_csv
         import_csv(self)
 
+    def release_session(self):
+        """Finish the current test's pending writes before leaving it.
+
+        Returns a warning text if some write failed (e.g. folder removed)."""
+        if self.session is None:
+            return ''
+        errors = self.session.close()
+        return ('Falha ao gravar arquivos do ensaio: ' + '; '.join(str(e) for _, e in errors)) if errors else ''
+
+    def use_session(self, session):
+        if session is not self.session:
+            self.release_session()
+        self.session = session
+        session.start_background_writes()
+
     def adopt_session(self, session):
         self.capture = None
         self.pending = None
-        self.session = session
+        self.use_session(session)
         self.set_sensors(session.config)
         self.post.set_session(session)
         self.point.clear()
@@ -525,7 +561,8 @@ class ModalApp(QMainWindow):
         if session.records:
             self.show_hit(session.records[-1])
         self.tabs.setCurrentIndex(1)
-        self.status.setText('Ensaio aberto. Clique nas capturas para revisar; decisões atualizam as médias e os arquivos.')
+        self.status.setText('Ensaio aberto. Clique nas capturas para revisar; decisões atualizam as médias e os arquivos.'
+                            + ''.join('\n'+w for w in session.load_warnings))
         self.refresh()
 
     def start(self):
@@ -541,8 +578,8 @@ class ModalApp(QMainWindow):
             selected = [replace(ch, enabled=True) for ch in self.channels if ch.number in channel_ids]
             config = ExperimentConfig(name='Ensaio modal', device_ip=self.ip.text(), sample_rate=c.sample_rate, channels=selected)
             path = Path(directory)/f'modal_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}'
-            self.session = ModalSession(path, c, {'mode': self.mode.currentText(), 'device_ip': self.ip.text(),
-                                                 'channels': [asdict(ch) for ch in selected]})
+            self.use_session(ModalSession(path, c, {'mode': self.mode.currentText(), 'device_ip': self.ip.text(),
+                                                    'channels': [asdict(ch) for ch in selected]}))
             if self.setup_study:
                 self.setup_study.save(path/'configuracao')
                 self.session.metadata['modal_setup'] = self.setup_study.report()
@@ -711,6 +748,7 @@ class ModalApp(QMainWindow):
         if self.capture:
             self.capture.cancel()
         def cleared(_=None):
+            warning = self.release_session()
             self.capture = self.session = self.pending = None
             self.controller = None
             self.live = DisplayBuffer(2)
@@ -726,7 +764,8 @@ class ModalApp(QMainWindow):
             self.folder.setText('Nenhum ensaio aberto.')
             self.progress.setText('0 batidas')
             self.quality.setText('Qualidade: aguardando ensaio.')
-            self.status.setText('Ensaio encerrado na interface. Capturas já salvas permanecem no disco, se disponível.')
+            self.status.setText('Ensaio encerrado na interface. Capturas já salvas permanecem no disco, se disponível.'
+                                + (f'\n{warning}' if warning else ''))
             self.tabs.setCurrentIndex(0)
             self.refresh()
         if self.controller and self.controller.running:
@@ -807,31 +846,34 @@ class ModalApp(QMainWindow):
     def show_hit(self, record):
         c = self.session.config
         sensor = max(0, self.sensor.currentIndex())
-        with np.load(self.session.directory/record['file']) as d:
-            t = (np.arange(c.n)-c.pre)/c.sample_rate
-            raw_a = d['acceleration_m_s2'] if sensor == 0 else d['accelerations_m_s2'][:, sensor]
-            # Original = the signal the window receives (baseline removed, band-pass
-            # if enabled); windowed = exactly what goes into the FFT. Display only.
-            force, acceleration = processed_signals(c, d['force_N'], raw_a)
-            _, _, windowed_force, windowed_acceleration = hit_spectra(c.for_sensor(sensor), d['force_N'], raw_a)
-            self.plot('force', t, force, overlay=[(windowed_force, WINDOWED_COLOR)])
-            self.plot('acceleration', t, acceleration, overlay=[(windowed_acceleration, WINDOWED_COLOR)])
-            filtered = ', filtrado' if c.bandpass_enabled else ''
-            for key, name, unit in (('force', 'Força', 'N'), ('acceleration', 'Aceleração', 'm/s²')):
-                self.plot_labels[key].setText(f'{name} [{unit}] — <span style="color:#2563eb">original{filtered}</span> · '
-                                              f'<span style="color:{WINDOWED_COLOR}">janelada</span>')
-            freq = np.fft.rfftfreq(c.n, 1/c.sample_rate)
-            for key, spectrum in [('fft_force', d['F']), ('fft_acceleration', d['A'] if sensor == 0 else d['responses_A'][sensor])]:
-                amplitude = abs(spectrum)/c.n
-                amplitude[1:-1 if c.n % 2 == 0 else None] *= 2
-                if key == 'fft_acceleration':
-                    amplitude = acceleration_psd(c, spectrum)
-                elif self.force_normalized.isChecked():
-                    amplitude = normalized_percent(freq, amplitude, c.high_cut if c.bandpass_enabled else None)
-                self.plot(key, freq, amplitude)
-            self.plot_labels['fft_force'].setText(
-                'FFT da força [%]' if self.force_normalized.isChecked()
-                else 'FFT da força [N]')
+        d = self.session.read_capture(record['file'], ('force_N', 'F') + (
+            ('acceleration_m_s2', 'A') if sensor == 0 else ('accelerations_m_s2', 'responses_A')))
+        t = (np.arange(c.n)-c.pre)/c.sample_rate
+        raw_a = d['acceleration_m_s2'] if sensor == 0 else d['accelerations_m_s2'][:, sensor]
+        # Original = the signal the window receives (baseline removed, band-pass
+        # if enabled); windowed = exactly what goes into the FFT (as in
+        # hit_spectra, filtering once). Display only.
+        force, acceleration = processed_signals(c, d['force_N'], raw_a)
+        force_window, response_window = windows(c.for_sensor(sensor), d['force_N'])
+        windowed_force, windowed_acceleration = force*force_window, acceleration*response_window
+        self.plot('force', t, force, overlay=[(windowed_force, WINDOWED_COLOR)])
+        self.plot('acceleration', t, acceleration, overlay=[(windowed_acceleration, WINDOWED_COLOR)])
+        filtered = ', filtrado' if c.bandpass_enabled else ''
+        for key, name, unit in (('force', 'Força', 'N'), ('acceleration', 'Aceleração', 'm/s²')):
+            self.plot_labels[key].setText(f'{name} [{unit}] — <span style="color:#2563eb">original{filtered}</span> · '
+                                          f'<span style="color:{WINDOWED_COLOR}">janelada</span>')
+        freq = np.fft.rfftfreq(c.n, 1/c.sample_rate)
+        for key, spectrum in [('fft_force', d['F']), ('fft_acceleration', d['A'] if sensor == 0 else d['responses_A'][sensor])]:
+            amplitude = abs(spectrum)/c.n
+            amplitude[1:-1 if c.n % 2 == 0 else None] *= 2
+            if key == 'fft_acceleration':
+                amplitude = acceleration_psd(c, spectrum)
+            elif self.force_normalized.isChecked():
+                amplitude = normalized_percent(freq, amplitude, c.high_cut if c.bandpass_enabled else None)
+            self.plot(key, freq, amplitude)
+        self.plot_labels['fft_force'].setText(
+            'FFT da força [%]' if self.force_normalized.isChecked()
+            else 'FFT da força [N]')
         contact = record.get('contact')
         contact_text = (f" | contato {contact['contact_ms']:.3g} ms ({contact['start_s']*1000:+.2f} a {contact['end_s']*1000:+.2f} ms)"
                         if contact else '')
@@ -851,16 +893,17 @@ class ModalApp(QMainWindow):
             return
         choice = self.estimator.currentText()
         main = choice if choice in ('H2', 'Hv') else 'H1'
-        f, h, coh = ensemble(self.session.config, hits, main)
+        names = {'H1 e H2': ['H2'], 'H1, H2 e Hv': ['H2', 'Hv']}.get(choice, [])
+        f, estimates, coh, force_density = frf_estimates(self.session.config, hits, (main, *names))
+        h = estimates[main]
         view = self.frf_view.currentIndex()
         scale = self.axis_y['frf'].currentText()
         self.axis_y['frf'].setEnabled(view in (0, 3))
-        keep = reliable_phase_bins(self.session.config, hits, h, coh)
+        keep = reliable_phase_bins(self.session.config, hits, h, coh, force_density)
         components = frf_components(h, view, keep, magnitude=scale)
         extra = [[], []]
-        names = {'H1 e H2': ['H2'], 'H1, H2 e Hv': ['H2', 'Hv']}.get(choice, [])
         for name in names:
-            other = ensemble(self.session.config, hits, name)[1]
+            other = estimates[name]
             reference = components[1][0] if view == 3 else None
             for slot, (values, _, _) in zip(extra, frf_components(other, view, keep, reference, magnitude=scale)):
                 slot.append((values, OVERLAY_COLORS[name]))
@@ -937,29 +980,27 @@ class ModalApp(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, 'Exportar batida', 'batida.csv', 'CSV (*.csv)')
         if path:
             try:
-                with np.load(self.session.directory/record['file']) as d:
-                    columns = [d['time'], d['force_N'], d['acceleration_m_s2']]
-                    header = 'tempo_s;forca_original_N;aceleracao_original_m_s2'
+                multi = len(self.session.config.sensors) > 1
+                d = self.session.read_capture(record['file'], ('time', 'force_N', 'acceleration_m_s2')
+                                              + (('accelerations_m_s2',) if multi else ()))
+                columns = [d['time'], d['force_N'], d['acceleration_m_s2']]
+                header = 'tempo_s;forca_original_N;aceleracao_original_m_s2'
+                if self.session.config.bandpass_enabled:
+                    columns.extend(processed_signals(self.session.config, d['force_N'], d['acceleration_m_s2']))
+                    header += ';forca_filtrada_N;aceleracao_filtrada_m_s2'
+                for i, sensor in enumerate(self.session.config.sensors[1:], 1):
+                    raw = d['accelerations_m_s2'][:, i]
+                    columns.append(raw)
+                    header += f';{sensor["name"]}_original_m_s2'
                     if self.session.config.bandpass_enabled:
-                        columns.extend(processed_signals(self.session.config, d['force_N'], d['acceleration_m_s2']))
-                        header += ';forca_filtrada_N;aceleracao_filtrada_m_s2'
-                    for i, sensor in enumerate(self.session.config.sensors[1:], 1):
-                        raw = d['accelerations_m_s2'][:, i]
-                        columns.append(raw)
-                        header += f';{sensor["name"]}_original_m_s2'
-                        if self.session.config.bandpass_enabled:
-                            columns.append(processed_signals(self.session.config, d['force_N'], raw)[1])
-                            header += f';{sensor["name"]}_filtrada_m_s2'
-                    np.savetxt(path, np.column_stack(columns), delimiter=';', header=header, comments='')
+                        columns.append(processed_signals(self.session.config, d['force_N'], raw)[1])
+                        header += f';{sensor["name"]}_filtrada_m_s2'
+                np.savetxt(path, np.column_stack(columns), delimiter=';', header=header, comments='')
             except Exception as exc:
                 self.error(exc)
 
     def process(self):
-        for _ in range(60):
-            try:
-                event = self.events.get_nowait()
-            except queue.Empty:
-                break
+        for event in drain(self.events, 60):
             try:
                 if event[0] == 'done':
                     self.busy = False
@@ -1012,6 +1053,10 @@ class ModalApp(QMainWindow):
                     self.work(self.controller.stop, lambda _: None)
                 # Do not repeatedly open dialogs on a broken data stream.
                 self.status.setText(f'Captura interrompida: {exc}')
+        if self.session is not None:
+            errors = self.session.take_write_errors()
+            if errors:
+                self.status.setText('Falha ao gravar arquivos do ensaio: ' + '; '.join(str(e) for _, e in errors))
         if self.capture and self.capture.armed:
             times, values = self.live.snapshot()
             if len(times):
@@ -1056,15 +1101,9 @@ class ModalApp(QMainWindow):
             event.ignore()
             if self.capture:
                 self.capture.cancel()
-            def shutdown():
-                if self.controller:
-                    self.controller.stop()
-                self.backend.disconnect()
-            def closed(_):
-                self.backend = self.controller = None
-                self.close()
-            self.work(shutdown, closed)
+            self.work(*device_shutdown(self))
             return
+        self.release_session()
         self.timer.stop()
         event.accept()
 

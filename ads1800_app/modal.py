@@ -1,17 +1,21 @@
 """Roving-hammer acquisition and ensemble H1/H2/Hv accelerance (SI units)."""
 from dataclasses import asdict, dataclass, field, replace
-from collections import deque
+from collections import OrderedDict
 from pathlib import Path
 from datetime import datetime
 import json
+import threading
 import math
 import uuid
+import zipfile
 
 import numpy as np
 from scipy.signal import butter, sosfilt
 from scipy.signal.windows import tukey
 from ads1800_app.monitor_signal import validate_bandpass
 from ads1800_app.frf_phase import excitation_mask, reliable_bins, unwrap_deg
+from ads1800_app.modal_store import (BackgroundWriter, atomic_write, npz_shapes, spectra_cache,
+                                    treatment_signature)
 
 
 FORCE_WINDOWS = ('Força', 'Tukey adaptativa', 'Retangular', 'Hann')
@@ -159,44 +163,65 @@ def processed_signals(c, force, acceleration):
 
 
 class ImpactCapture:
-    """One explicitly armed hit; continuity and pretrigger survive block boundaries."""
+    """One explicitly armed hit; continuity and pretrigger survive block boundaries.
+
+    Blocks are processed with array operations: the per-sample decisions of the
+    trigger (arming below 50% of the threshold, rest check of the responses
+    below 1% of it, crossing the threshold) are located with vectorized masks
+    and only the few events in a block are handled one by one. The result is
+    the same as testing sample by sample.
+    """
     def __init__(self, config):
         config.validate()
         self.config = config
-        self.history = deque(maxlen=config.pre)
-        self.pending = None
+        self.columns = 2+len(config.sensors)
+        self._history = np.empty((0, self.columns))
+        self._buffer = None
+        self._count = 0
         self.armed = False
         self.point = None
         self.last_time = None
         self.below = False
         self.quiet_armed = False
-        self.quiet_history = deque(maxlen=max(2, round(config.quiet_duration*config.sample_rate)))
+        self.quiet_length = max(2, round(config.quiet_duration*config.sample_rate))
+        self._quiet = np.empty((0, len(config.sensors)))
+        self._quiet_step = max(1, round(.02*config.sample_rate))
         self._quiet_revision = 0
-        self._quiet_checked = -max(1, round(.02*config.sample_rate))
+        self._quiet_checked = -self._quiet_step
         self._quiet_cached = False
+
+    @property
+    def pending(self):
+        """Samples of the capture in progress (pretrigger + after), or None."""
+        return None if self._buffer is None else self._buffer[:self._count]
+
+    @property
+    def history(self):
+        """Last pretrigger samples (rows t, force, accelerations...)."""
+        return self._history
 
     def arm(self, point):
         if point not in [p[0] for p in self.config.points]:
             raise ValueError('Ponto desconhecido.')
         self.point = point
-        self.pending = None
+        self._buffer = None
         self.armed = True
         self.below = False
         self.quiet_armed = False
 
     def cancel(self):
         self.armed = False
-        self.pending = None
+        self._buffer = None
 
     @property
     def ready(self):
-        waiting = self.armed and self.pending is None and self.below and len(self.history) == self.config.pre
+        waiting = self.armed and self._buffer is None and self.below and len(self._history) == self.config.pre
         if waiting and self.config.rearm_noise_limits:
-            f = self.history[-1][1]-self.config.trigger_offset
+            f = self._history[-1, 1]-self.config.trigger_offset
             if abs(f) < self.config.threshold*.01:
                 # Refresh at display/status frequency, so the announced ready
                 # state is current without scanning a long buffer per sample.
-                self._quiet_checked = self._quiet_revision-max(1, round(.02*self.config.sample_rate))
+                self._quiet_checked = self._quiet_revision-self._quiet_step
                 self.quiet_armed = self.response_quiet
         return bool(waiting and self.quiet_armed)
 
@@ -204,13 +229,123 @@ class ImpactCapture:
     def response_quiet(self):
         if not self.config.rearm_noise_limits:
             return True
-        if len(self.quiet_history) < self.quiet_history.maxlen:
+        if len(self._quiet) < self.quiet_length:
             return False
         # Remove local DC, but retain residual vibration when deciding to rearm.
-        if self._quiet_revision-self._quiet_checked >= max(1, round(.02*self.config.sample_rate)):
-            self._quiet_cached = bool(np.all(np.std(np.asarray(self.quiet_history), axis=0) <= self.config.rearm_noise_limits))
+        if self._quiet_revision-self._quiet_checked >= self._quiet_step:
+            self._quiet_cached = self._is_quiet(self._quiet)
             self._quiet_checked = self._quiet_revision
         return self._quiet_cached
+
+    def _is_quiet(self, window):
+        return bool(np.all(np.std(window, axis=0) <= self.config.rearm_noise_limits))
+
+    @staticmethod
+    def _tail(values, count):
+        return values[max(0, len(values)-count):] if count > 0 else values[:0]
+
+    def _append(self, rows):
+        """Pretrigger and rest histories follow every sample, as before."""
+        if len(rows):
+            self._history = self._tail(np.concatenate([self._history, rows]), self.config.pre)
+            self._quiet = self._tail(np.concatenate([self._quiet, rows[:, 2:]]), self.quiet_length)
+            self._quiet_revision += len(rows)
+
+    def _quiet_at(self, rows, positions):
+        """``response_quiet`` evaluated, in order, before each of ``positions``
+        (indices in ``rows``), with its cache. Returns the last value."""
+        if not self.config.rearm_noise_limits:
+            return True
+        start_length, start_revision = len(self._quiet), self._quiet_revision
+        # The rest buffer is full from this index on (it only grows here).
+        full_from = max(0, self.quiet_length-start_length)
+        value = False
+        index = np.searchsorted(positions, full_from)
+        while index < len(positions):
+            # Next evaluation that refreshes the cache: full and a step since the last.
+            first = max(full_from, self._quiet_checked+self._quiet_step-start_revision)
+            index = max(index, np.searchsorted(positions, first))
+            if index >= len(positions):
+                break
+            j = int(positions[index])
+            window = self._tail(np.concatenate([self._quiet, rows[:j, 2:]]), self.quiet_length)
+            self._quiet_cached = self._is_quiet(window)
+            self._quiet_checked = start_revision+j
+            index += 1
+        if len(positions):
+            value = self._quiet_cached if positions[-1] >= full_from else False
+        return value
+
+    def _armed_scan(self, rows):
+        """Armed, pretrigger full, no capture yet. Returns the index of the
+        sample that starts a capture, or None; state follows the samples before it."""
+        c = self.config
+        while len(rows):
+            centered = rows[:, 1]-c.trigger_offset
+            level = abs(centered) if c.polarity == 'Absoluto' else centered if c.polarity == 'Positivo' else -centered
+            low = level < c.threshold*.5
+            below_before = self.below | ((np.cumsum(low)-low) > 0)
+            events = np.flatnonzero((level >= c.threshold) & below_before)
+            end = int(events[0]) if len(events) else len(rows)
+            quiet = np.flatnonzero(level[:end] < c.threshold*.01)
+            if len(quiet):
+                self.quiet_armed = self._quiet_at(rows, quiet)
+            self.below = bool(self.below or low[:end].any())
+            if not len(events):
+                self._append(rows)
+                return None
+            self._append(rows[:end])
+            if self.quiet_armed:
+                return end
+            # Crossing while the responses were not at rest: wait for a new arming.
+            self.below = False
+            self.quiet_armed = False
+            self._append(rows[end:end+1])
+            rows = rows[end+1:]
+            self._offset += end+1
+        return None
+
+    def _process(self, rows):
+        c = self.config
+        result = None
+        position = 0
+        while position < len(rows):
+            rest = rows[position:]
+            if self._buffer is not None:
+                take = min(c.n-self._count, len(rest))
+                self._buffer[self._count:self._count+take] = rest[:take]
+                self._count += take
+                self._append(rest[:take])
+                position += take
+                if self._count == c.n:
+                    result = (self.point, self._buffer)
+                    self.cancel()
+            elif not self.armed:
+                self._append(rest)
+                position = len(rows)
+            elif len(self._history) < c.pre:
+                take = min(c.pre-len(self._history), len(rest))
+                self._append(rest[:take])
+                position += take
+            else:
+                self._offset = 0
+                start = self._armed_scan(rest)
+                if start is None:
+                    position = len(rows)
+                    continue
+                start += self._offset
+                self._buffer = np.empty((c.n, self.columns))
+                self._buffer[:c.pre] = self._history
+                self._buffer[c.pre] = rest[start]
+                self._count = c.pre+1
+                self.below = False
+                self.quiet_armed = False
+                self._append(rest[start:start+1])
+                position += start+1
+                if self._count == c.n:
+                    result = (self.point, self._buffer)
+                    self.cancel()
+        return result
 
     def feed(self, times, force, acceleration):
         acceleration = np.asarray(acceleration)
@@ -222,44 +357,29 @@ class ImpactCapture:
         if not (len(times) == len(force) == len(acceleration)):
             self.cancel()
             raise ValueError('Bloco com tamanhos de canais diferentes.')
-        result = None
         c = self.config
-        for t, f, a in zip(times, force, acceleration):
-            if not np.isfinite([t, f, *a]).all() or (self.last_time is not None and
-                    not .5 / c.sample_rate < t-self.last_time < 1.5 / c.sample_rate):
-                self.cancel()
-                self.history.clear()
-                self.quiet_history.clear()
-                self._quiet_cached = False
-                self._quiet_revision = 0
-                self._quiet_checked = -max(1, round(.02*c.sample_rate))
-                self.last_time = None
-                raise ValueError('Descontinuidade ou amostras inválidas: batida cancelada; rearme.')
-            self.last_time = t
-            row = (t, f, *a)
-            if self.pending is not None:
-                self.pending.append(row)
-                if len(self.pending) == c.n:
-                    result = (self.point, np.asarray(self.pending))
-                    self.cancel()
-            elif self.armed and len(self.history) == c.pre:
-                centered = f-c.trigger_offset
-                level = abs(centered) if c.polarity == 'Absoluto' else centered if c.polarity == 'Positivo' else -centered
-                if level < c.threshold * .5:
-                    self.below = True
-                    # Check quiet before the pulse rises, then retain readiness
-                    # through the rising edge. Its own acceleration must not
-                    # veto a higher (50%-of-peak) force trigger.
-                    if level < c.threshold*.01:
-                        self.quiet_armed = self.response_quiet
-                if self.below and level >= c.threshold:
-                    if self.quiet_armed:
-                        self.pending = list(self.history) + [row]
-                    self.below = False
-                    self.quiet_armed = False
-            self.history.append(row)
-            self.quiet_history.append(a)
-            self._quiet_revision += 1
+        if not len(times):
+            return None
+        rows = np.column_stack([np.asarray(times, float), np.asarray(force, float), np.asarray(acceleration, float)])
+        bad = ~np.isfinite(rows).all(axis=1)
+        steps = np.diff(rows[:, 0], prepend=np.nan if self.last_time is None else self.last_time)
+        with np.errstate(invalid='ignore'):
+            continuity = (steps > .5/c.sample_rate) & (steps < 1.5/c.sample_rate)
+        if self.last_time is None:
+            continuity[0] = True
+        bad |= ~continuity
+        first_bad = int(np.argmax(bad)) if bad.any() else len(rows)
+        result = self._process(rows[:first_bad])
+        if first_bad < len(rows):
+            self.cancel()
+            self._history = self._history[:0]
+            self._quiet = self._quiet[:0]
+            self._quiet_cached = False
+            self._quiet_revision = 0
+            self._quiet_checked = -self._quiet_step
+            self.last_time = None
+            raise ValueError('Descontinuidade ou amostras inválidas: batida cancelada; rearme.')
+        self.last_time = float(rows[-1, 0])
         return result
 
 
@@ -481,6 +601,43 @@ def spectral_densities(c, hits):
 ESTIMATORS = ('H1', 'H2', 'Hv')
 
 
+def frf_estimates(c, hits, estimators=ESTIMATORS):
+    """Several estimators from one pass over the hits (see ``ensemble``).
+
+    Returns ``freq, {estimator: H}, coherence, Sff``; the spectral densities
+    are computed once and shared, so H1, H2 and Hv cost about one estimate.
+    """
+    if any(e not in ESTIMATORS for e in estimators):
+        raise ValueError('Estimador da FRF deve ser H1, H2 ou Hv.')
+    freq = np.fft.rfftfreq(c.n, 1/c.sample_rate)
+    if not hits:
+        return (freq, {e: np.full(len(freq), np.nan, complex) for e in estimators},
+                np.full(len(freq), np.nan), None)
+    ff, aa, af = spectral_densities(c, hits)
+    valid = (ff > max(float(ff.max())*1e-10, 1e-30)) & (aa > 1e-30)
+    if c.bandpass_enabled:
+        valid &= (freq >= c.low_cut) & (freq <= c.high_cut)
+    if c.analysis_band is not None:
+        valid &= (freq >= c.analysis_band[0]) & (freq <= c.analysis_band[1])
+    cross = valid & (abs(af) > 1e-30)
+    result = {}
+    for estimator in estimators:
+        h = np.full(len(freq), np.nan, complex)
+        if estimator == 'H2':
+            h[cross] = aa[cross]/np.conj(af[cross])
+        elif estimator == 'Hv':
+            h[cross] = np.sqrt(aa[cross]/ff[cross])*af[cross]/abs(af[cross])
+        else:
+            h[valid] = af[valid]/ff[valid]
+        result[estimator] = h
+    coherence = np.full(len(freq), np.nan)
+    if len(hits) >= 2:
+        # As before, coherence follows the bins valid for the main estimator.
+        mask = valid if estimators[0] == 'H1' else cross
+        coherence[mask] = np.clip(abs(af[mask])**2/(ff[mask]*aa[mask]), 0, 1)
+    return freq, result, coherence, ff
+
+
 def ensemble(c, hits, estimator='H1'):
     """Averaged accelerance and ordinary coherence of the hits.
 
@@ -495,38 +652,19 @@ def ensemble(c, hits, estimator='H1'):
     """
     if estimator not in ESTIMATORS:
         raise ValueError('Estimador da FRF deve ser H1, H2 ou Hv.')
-    freq = np.fft.rfftfreq(c.n, 1/c.sample_rate)
-    if not hits:
-        return freq, np.full(len(freq), np.nan, complex), np.full(len(freq), np.nan)
-    ff, aa, af = spectral_densities(c, hits)
-    valid = (ff > max(float(ff.max())*1e-10, 1e-30)) & (aa > 1e-30)
-    if c.bandpass_enabled:
-        valid &= (freq >= c.low_cut) & (freq <= c.high_cut)
-    if c.analysis_band is not None:
-        valid &= (freq >= c.analysis_band[0]) & (freq <= c.analysis_band[1])
-    h1 = np.full(len(freq), np.nan, complex)
-    if estimator == 'H2':
-        valid &= abs(af) > 1e-30
-        h1[valid] = aa[valid]/np.conj(af[valid])
-    elif estimator == 'Hv':
-        valid &= abs(af) > 1e-30
-        h1[valid] = np.sqrt(aa[valid]/ff[valid])*af[valid]/abs(af[valid])
-    else:
-        h1[valid] = af[valid]/ff[valid]
-    coherence = np.full(len(freq), np.nan)
-    if len(hits) >= 2:
-        coherence[valid] = np.clip(abs(af[valid])**2/(ff[valid]*aa[valid]), 0, 1)
-    return freq, h1, coherence
+    freq, result, coherence, _ = frf_estimates(c, hits, (estimator,))
+    return freq, result[estimator], coherence
 
 
-def reliable_phase_bins(c, hits, h1, coherence):
+def reliable_phase_bins(c, hits, h1, coherence, force_density=None):
     """Bins where the H1 phase is meaningful: excited by the hammer and coherent.
 
     Only display and the unwrapped column use this; H1 itself is unchanged.
+    ``force_density`` (Sff from ``frf_estimates``) avoids recomputing it.
     """
     if not hits:
         return np.zeros(len(h1), bool)
-    force = spectral_densities(c, hits)[0]
+    force = spectral_densities(c, hits)[0] if force_density is None else force_density
     return reliable_bins(h1, coherence, excitation=excitation_mask(force, valid=np.isfinite(h1)))
 
 
@@ -547,7 +685,38 @@ class ModalSession:
         self.records = []
         self.metadata = dict(acquisition_metadata or {})
         self.metadata.setdefault('session_created_at', datetime.now().astimezone().isoformat(timespec='seconds'))
+        self._init_storage()
         self.save_manifest()
+
+    def _init_storage(self):
+        self.writer = None      # None: writes happen immediately (scripts, tests)
+        self._unsaved = {}      # capture file -> arrays still being written
+        self._recent = OrderedDict()  # last captures read from disk
+        self._recent_lock = threading.Lock()
+        self.load_warnings = []
+
+    def start_background_writes(self):
+        """Interface mode: compress captures and write FRF files off the GUI thread."""
+        if self.writer is None:
+            self.writer = BackgroundWriter()
+
+    def take_write_errors(self):
+        return [] if self.writer is None else self.writer.take_errors()
+
+    def flush(self):
+        """Wait for pending writes; raise if any failed."""
+        if self.writer is None:
+            return
+        errors = self.writer.flush()
+        if errors:
+            raise OSError('Falha ao gravar arquivos do ensaio: ' + '; '.join(str(e) for _, e in errors))
+
+    def close(self):
+        """Finish pending writes and stop the writer thread."""
+        if self.writer is None:
+            return []
+        writer, self.writer = self.writer, None
+        return writer.close()
 
     @classmethod
     def load(cls, directory):
@@ -557,26 +726,42 @@ class ModalSession:
             raise ValueError('Versão de ensaio não suportada.')
         config = ModalConfig.from_dict(payload['config'])
         config.validate()
-        records = payload['records']
-        for record in records:
+        records, missing = [], []
+        sensors = len(config.sensors)
+        expected = {'time': (config.n,), 'force_N': (config.n,), 'acceleration_m_s2': (config.n,),
+                    'F': (config.n//2+1,), 'A': (config.n//2+1,)}
+        if sensors > 1:
+            expected.update(accelerations_m_s2=(config.n, sensors), responses_A=(sensors, config.n//2+1))
+        points = {p[0] for p in config.points}
+        for record in payload['records']:
             path = (directory/record['file']).resolve()
             if path.parent != directory or path.suffix != '.npz':
                 raise ValueError('Caminho de captura inválido.')
-            if record['point'] not in [p[0] for p in config.points] or record['status'] not in STATUSES:
+            if record['point'] not in points or record['status'] not in STATUSES:
                 raise ValueError('Registro de captura inválido.')
-            with np.load(path, allow_pickle=False) as data:
-                for name in ('time', 'force_N', 'acceleration_m_s2', 'F', 'A'):
-                    expected = config.n//2+1 if name in ('F', 'A') else config.n
-                    if data[name].shape != (expected,) or not np.isfinite(data[name]).all():
-                        raise ValueError('Arquivo de captura incompleto ou inválido.')
-                if len(config.sensors) > 1:
-                    for key, shape in [('accelerations_m_s2', (config.n, len(config.sensors))),
-                                       ('responses_A', (len(config.sensors), config.n//2+1))]:
-                        if key not in data or data[key].shape != shape or not np.isfinite(data[key]).all():
-                            raise ValueError('Arquivo com acelerômetros incompletos ou inválidos.')
+            if not path.exists():
+                # E.g. the program closed while the capture was still being written.
+                missing.append(record)
+                continue
+            # Shapes come from the NPZ headers; the values are checked (finite)
+            # when a capture is used, so opening a test does not decompress every hit.
+            try:
+                shapes = npz_shapes(path)
+            except (OSError, ValueError, zipfile.BadZipFile) as exc:
+                raise ValueError(f"Arquivo de captura ilegível: {record['file']}") from exc
+            for name, shape in expected.items():
+                if shapes.get(name) != shape:
+                    raise ValueError('Arquivo com acelerômetros incompletos ou inválidos.'
+                                     if name in ('accelerations_m_s2', 'responses_A') else
+                                     'Arquivo de captura incompleto ou inválido.')
+            records.append(record)
         session = cls.__new__(cls)
         session.directory, session.config = directory, config
         session.records, session.metadata = records, payload.get('acquisition', {})
+        session._init_storage()
+        if missing:
+            names = ', '.join(f"{r['point']} ({r['status']})" for r in missing)
+            session.load_warnings.append(f'{len(missing)} captura(s) sem arquivo foram ignoradas: {names}.')
         return session
 
     def save_manifest(self):
@@ -604,7 +789,7 @@ class ModalSession:
         self.save_manifest()
         return record, analysis
 
-    def _save_capture(self, config, data):
+    def _save_capture(self, config, data, background=True):
         analyses = [analyze_hit(config.for_sensor(i), data[:, [0, 1, i+2]]) for i in range(len(config.sensors))]
         analysis = dict(analyses[0])
         if len(analyses) > 1:
@@ -615,20 +800,75 @@ class ModalSession:
         # *_raw are the equipment's engineering values; *_N / *_m_s2 = raw × factor.
         factors = np.asarray([config.force_factor, *[s['factor'] for s in config.sensors]], float)
         raw = data[:, 1:]/factors
-        np.savez_compressed(self.directory/filename, time=data[:, 0], force_N=data[:, 1],
-                            acceleration_m_s2=data[:, 2], force_raw=raw[:, 0], accelerations_raw=raw[:, 1:],
-                            conversion_factors=factors, F=analysis['F'], A=analysis['A'], **arrays)
+        content = dict(time=data[:, 0], force_N=data[:, 1], acceleration_m_s2=data[:, 2], force_raw=raw[:, 0],
+                       accelerations_raw=raw[:, 1:], conversion_factors=factors, F=analysis['F'], A=analysis['A'], **arrays)
+        # The spectra just computed are the stored ones and, being computed now
+        # from the raw record, also what post-processing would recompute.
+        signature = treatment_signature(config)
+        for i, a in enumerate(analyses):
+            spectra = {'F': analysis['F'], 'A': a['A']}
+            spectra_cache.put(('salvo', str(self.directory/filename), i, signature), spectra)
+            spectra_cache.put(('bruto', str(self.directory/filename), i, signature), spectra)
+        path = self.directory/filename
+        def write():
+            def save(temporary):
+                with open(temporary, 'wb') as handle:
+                    np.savez_compressed(handle, **content)
+            atomic_write(path, save)
+        if self.writer is not None and background:
+            self._unsaved[filename] = content
+            def job():
+                try:
+                    write()
+                finally:
+                    self._unsaved.pop(filename, None)
+            self.writer.submit(('captura', filename), job)
+        else:
+            write()
         return filename, analysis, analyses
+
+    RECENT_CAPTURES = 12
+
+    def read_capture(self, filename, keys):
+        """Arrays of a saved capture (from memory while it is still being written).
+
+        The last captures read stay in memory (read-only), so going back and
+        forth between hits does not decompress the same file again.
+        """
+        content = self._unsaved.get(filename)
+        if content is not None:
+            return {k: content[k] for k in keys}
+        with self._recent_lock:
+            recent = self._recent.get(filename)
+            if recent is not None and all(k in recent for k in keys):
+                self._recent.move_to_end(filename)
+                return {k: recent[k] for k in keys}
+        with np.load(self.directory/filename, allow_pickle=False) as data:
+            loaded = {k: data[k] for k in keys}
+        for array in loaded.values():
+            array.setflags(write=False)
+        with self._recent_lock:
+            self._recent[filename] = {**self._recent.get(filename, {}), **loaded}
+            self._recent.move_to_end(filename)
+            while len(self._recent) > self.RECENT_CAPTURES:
+                self._recent.popitem(last=False)
+        return loaded
+
+    def _stored_spectra(self, filename, sensor):
+        def load():
+            keys = ('F', 'A') if sensor == 0 else ('F', 'responses_A')
+            data = self.read_capture(filename, keys)
+            spectra = {'F': data['F'], 'A': data['A'] if sensor == 0 else data['responses_A'][sensor]}
+            if not all(np.isfinite(v).all() for v in spectra.values()):
+                raise ValueError(f'Arquivo de captura incompleto ou inválido: {filename}')
+            return spectra
+        return spectra_cache.get(('salvo', str(self.directory/filename), sensor, treatment_signature(self.config)), load)
 
     def hits(self, point, sensor=0):
         if not 0 <= sensor < len(self.config.sensors):
             raise ValueError('Acelerômetro desconhecido.')
-        hits = []
-        for record in self.records:
-            if record['point'] == point and record['status'] == 'aceita':
-                with np.load(self.directory/record['file']) as data:
-                    hits.append({'F': data['F'], 'A': data['A'] if sensor == 0 else data['responses_A'][sensor]})
-        return hits
+        return [dict(self._stored_spectra(record['file'], sensor)) for record in self.records
+                if record['point'] == point and record['status'] == 'aceita']
 
     def review(self, record, accept):
         self.set_status([record], 'aceita' if accept else 'rejeitada')
@@ -657,6 +897,7 @@ class ModalSession:
         records = list(records)
         if any(not any(r is record for r in self.records) for record in records):
             raise ValueError('Captura não pertence ao ensaio.')
+        self.flush()  # the files are moved below
         removed = {id(r) for r in records}
         kept = [r for r in self.records if id(r) not in removed]
         previous, self.records = self.records, kept
@@ -688,15 +929,16 @@ class ModalSession:
         previous = self.config
         updated = replace(previous, **changes)
         updated.validate()
+        self.flush()  # every capture is read, rewritten and the old files removed
+        multi = len(updated.sensors) > 1
         written, files = [], []
         try:
             for record in self.records:
-                with np.load(self.directory/record['file'], allow_pickle=False) as saved:
-                    data = np.column_stack([saved['time'], saved['force_N'],
-                                            saved['accelerations_m_s2'] if 'accelerations_m_s2' in saved else saved['acceleration_m_s2']])
+                saved = self.read_capture(record['file'], ('time', 'force_N', 'accelerations_m_s2' if multi else 'acceleration_m_s2'))
+                data = np.column_stack(list(saved.values()))
                 gap = record.get('trigger', {}).get('double_hit_gap_s', updated.double_hit_gap)
                 c = replace(updated, double_hit_gap=gap)
-                filename, analysis, analyses = self._save_capture(c, data)
+                filename, analysis, analyses = self._save_capture(c, data, background=False)
                 written.append(filename)
                 files.append((filename, analysis, analyses))
         except Exception:
@@ -733,25 +975,36 @@ class ModalSession:
     def _spectra(self, points):
         result = {}
         for point in points:
-            hits = [self.hits(point, i) for i in range(len(self.config.sensors))]
-            result[point] = [(hits[i], *ensemble(self.config, h)) for i, h in enumerate(hits)]
+            sensors = []
+            for i in range(len(self.config.sensors)):
+                hits = self.hits(point, i)
+                sensors.append((hits, *frf_estimates(self.config, hits)))
+            result[point] = sensors
         return result
 
     def _write_frfs(self, spectra):
         for point, sensors in spectra.items():
             # Filenames use numeric indices, never user-supplied point names.
             index = [p[0] for p in self.config.points].index(point) + 1
-            for i, (hits, freq, h1, coherence) in enumerate(sensors):
+            for i, (hits, freq, estimates, coherence, force_density) in enumerate(sensors):
                 suffix = '' if i == 0 else f'_acelerometro_{i+1}'
+                h1, h2, hv = estimates['H1'], estimates['H2'], estimates['Hv']
                 # Appended column: unwrapped only where excited and coherent (NaN elsewhere).
-                unwrapped = unwrap_deg(h1, reliable_phase_bins(self.config, hits, h1, coherence))
+                unwrapped = unwrap_deg(h1, reliable_phase_bins(self.config, hits, h1, coherence, force_density))
                 # H2 and Hv columns are appended: earlier columns keep their positions.
-                h2 = ensemble(self.config, hits, 'H2')[1]
-                hv = ensemble(self.config, hits, 'Hv')[1]
-                np.savetxt(self.directory/f'frf_ponto_{index}{suffix}.csv',
-                           np.column_stack([freq, h1.real, h1.imag, abs(h1), np.angle(h1, deg=True), coherence, unwrapped,
-                                            h2.real, h2.imag, abs(h2), np.angle(h2, deg=True),
-                                            hv.real, hv.imag, abs(hv), np.angle(hv, deg=True)]),
-                           delimiter=';', header='Hz;H1_real_m_s2_N;H1_imag_m_s2_N;H1_modulo_m_s2_N;fase_graus;coerencia;'
-                           'fase_desdobrada_graus;H2_real_m_s2_N;H2_imag_m_s2_N;H2_modulo_m_s2_N;H2_fase_graus;'
-                           'Hv_real_m_s2_N;Hv_imag_m_s2_N;Hv_modulo_m_s2_N;Hv_fase_graus', comments='')
+                table = np.column_stack([freq, h1.real, h1.imag, abs(h1), np.angle(h1, deg=True), coherence, unwrapped,
+                                         h2.real, h2.imag, abs(h2), np.angle(h2, deg=True),
+                                         hv.real, hv.imag, abs(hv), np.angle(hv, deg=True)])
+                path = self.directory/f'frf_ponto_{index}{suffix}.csv'
+                def write(path=path, table=table):
+                    atomic_write(path, lambda temporary: np.savetxt(
+                        temporary, table, delimiter=';', comments='',
+                        header='Hz;H1_real_m_s2_N;H1_imag_m_s2_N;H1_modulo_m_s2_N;fase_graus;coerencia;'
+                               'fase_desdobrada_graus;H2_real_m_s2_N;H2_imag_m_s2_N;H2_modulo_m_s2_N;H2_fase_graus;'
+                               'Hv_real_m_s2_N;Hv_imag_m_s2_N;Hv_modulo_m_s2_N;Hv_fase_graus'))
+                if self.writer is None:
+                    write()
+                else:
+                    # Text formatting is slow on long records; a newer table for
+                    # the same file replaces one still waiting.
+                    self.writer.submit(('frf', str(path)), write, delay=.5)

@@ -49,9 +49,42 @@ ensaio**, **Monitor de impactos** ou **Pós-processamento**.
    manual**. As batidas do assistente não entram nas médias do ensaio.
 
 **Nova série de conferência** descarta as batidas de conferência (elas permanecem
-no diagnóstico) e mantém a primeira. Alterar banda, acelerômetro, ponto,
-detecção, número de batidas ou tolerâncias invalida a medição; clique em
-**Recomeçar as batidas**. Em **Registro**, escolha **Última batida**, **Primeira
+no diagnóstico) e mantém a primeira. Alterar banda, tempo máximo, acelerômetro,
+ponto ou detecção muda a própria aquisição e invalida a medição; clique em
+**Recomeçar as batidas**.
+
+### Pausar para ajustar os parâmetros
+
+**Pausar** (disponível durante a medição do ruído e a espera das batidas) para a
+aquisição sem descartar nada: a primeira batida, as batidas de conferência e a
+sugestão continuam guardadas e os gráficos ficam no último estado. Pausado, é
+possível ajustar janelas de força e resposta, critérios de coerência, **Batidas
+consistentes** e as tolerâncias de **Variação máx.**. Essas quatro últimas não
+exigem mais recomeçar: as batidas já medidas são reavaliadas em segundo plano com
+os novos valores (o grupo consistente é escolhido de novo, e o trigger, a duração
+e a janela de força são recalculados a partir dele). **Continuar** religa a
+aquisição na taxa final, mede de novo 0,5 s de ruído e segue somando batidas à
+mesma série. Pausar antes da primeira batida apenas recomeça a espera dela.
+
+O mesmo vale depois do **OK**: aumentar o número de batidas ou apertar uma
+tolerância reavalia a série; se faltarem batidas, o botão mostra **Continuar**
+para medir apenas as que faltam.
+
+### Salvar o resultado do assistente com a configuração
+
+Em **Salvar configuração**, quando o assistente confirmou os parâmetros atuais,
+o `modal.json` passa a conter também o relatório do assistente (seção
+`assistente`), e os sinais medidos (ruído, primeira batida e conferências) vão
+para a pasta `<nome>_assistente/` ao lado do arquivo. Ao **Carregar
+configuração**, os parâmetros voltam exatamente como confirmados, inclusive os
+que não têm campo na tela (offset do trigger, limites e tempo de repouso para
+rearmar, banda de análise, intervalo de impacto duplo), e o estado aparece como
+“Configuração confirmada pelo assistente em … (carregada de arquivo)”. O
+próximo ensaio registra o diagnóstico em `configuracao/`, como se o assistente
+tivesse sido feito na hora. Alterar depois um parâmetro de aquisição volta para a
+configuração manual. Arquivos salvos sem o assistente também preservam esses
+valores ocultos enquanto o formulário não for alterado; arquivos de versões
+anteriores continuam abrindo. Em **Registro**, escolha **Última batida**, **Primeira
 batida** ou **Última conferência**. O martelo bruto do topo permanece ao vivo.
 
 ## Ensaio automático (sem ir ao computador)

@@ -68,6 +68,9 @@ conexão ao hardware. Clique em uma captura para rever os sinais e alterar sua
 aceitação. A mudança recalcula as médias e atualiza os arquivos. Para um novo
 ensaio, a configuração é feita na primeira aba. Configurações JSON podem ser
 salvas separadamente e carregadas após conectar, para conferir canais e taxa.
+Quando os parâmetros foram confirmados pelo assistente de batidas, o resultado
+dele é salvo junto e restaurado ao carregar (detalhes em
+`docs/CONFIGURACAO_MODAL_ASSISTIDA.md`).
 
 ### Seleção, desabilitação e exclusão de batidas
 
@@ -321,6 +324,19 @@ As escalas mudam apenas a exibição: valores calculados, arquivos e ajuste não
   fase em graus, coerência, fase desdobrada e, nas últimas colunas, a H2 e depois a Hv
   (partes real e imaginária, módulo e fase de cada uma). As colunas anteriores mantêm suas posições. O índice
   corresponde à ordem dos pontos em `session.json`.
+- **Gravação e desempenho.** Na interface, a compressão de cada `impacto_*.npz` e a
+  escrita dos `frf_ponto_*.csv` acontecem em segundo plano, para a tela não travar após
+  cada batida ou decisão (os CSV aguardam cerca de 0,5 s; decisões seguidas no mesmo ponto
+  gravam o arquivo uma vez, com o conteúdo mais recente). Os arquivos são escritos em um
+  `.tmp` e renomeados, de modo que nunca fica um arquivo pela metade. Antes de alterar o
+  tratamento, excluir batidas, sair do ensaio ou fechar o programa, tudo o que está
+  pendente é gravado. Uma falha de gravação aparece na barra de status.
+  Ao abrir, o programa confere apenas os cabeçalhos dos `.npz` (formato e tamanho); os
+  valores são verificados quando a batida é usada, o que torna a abertura quase
+  instantânea. Uma captura listada em `session.json` cujo arquivo não existe (por
+  exemplo, programa fechado no meio da gravação) é ignorada, com aviso na barra de status.
+  Espectros já calculados ficam em memória (até ~256 MB) e só são recalculados quando o
+  tratamento muda; nada disso altera os valores calculados ou gravados.
 - **Exportar sinais da batida selecionada**: CSV com tempo, força e aceleração.
   Com filtro ativado, inclui as colunas originais e as colunas de força e aceleração
   filtradas, identificadas no cabeçalho.
@@ -474,6 +490,15 @@ Na aba **3. Pós-processamento modal**, após parar a aquisição ou abrir um en
    `modos.csv`, `formas_modais.csv` e `frfs_ajustadas.npz`. O JSON inclui geometria,
    parâmetros, alertas e identificação das capturas utilizadas. O NPZ contém as
    FRFs medidas e ajustadas complexas, frequências, coerência e nomes dos pontos.
+
+**Pontos usados no pós-processamento.** A lista abaixo do tratamento mostra cada
+ponto de impacto com o número de batidas aceitas entre parênteses. Desmarcar um
+ponto o retira do ajuste, da identificação (MISO e MIMO), da matriz MAC, da média
+das FRFs e do relatório, sem apagar a geometria nem as batidas. A escolha fica
+salva no `session.json` (`post_excluded_points`) e volta ao reabrir o ensaio. Na
+vista dos modos, os pontos excluídos aparecem como um “×” cinza, sem
+deslocamento. A aba **Coerências** continua mostrando todos os pontos, para
+ajudar a decidir quais excluir. O relatório lista os pontos excluídos.
 
 Mudar configurações ou a aceitação de uma captura invalida o resultado exibido.
 Os relatórios já exportados são snapshots das capturas listadas no próprio relatório.

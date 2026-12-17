@@ -18,6 +18,7 @@ from ads1800_app.config import ADS1800_SAMPLE_RATES, DEFAULT_DEVICE_IP, ChannelC
 from ads1800_app.controller import AcquisitionController
 
 from ads1800_app.ui.plots import PlotDashboard
+from ads1800_app.ui.workers import device_shutdown, drain
 from dataclasses import replace
 
 
@@ -347,11 +348,7 @@ class Ads1800App(QMainWindow):
 
     def _process_events(self):
         # Bound each batch so a large backlog cannot monopolize the UI loop.
-        for _ in range(200):
-            try:
-                event = self.events.get_nowait()
-            except queue.Empty:
-                break
+        for event in drain(self.events, 200):
             kind = event[0]
             if kind == 'data':
                 if event[1] == self._session:
@@ -375,14 +372,7 @@ class Ads1800App(QMainWindow):
             return
         if self.backend:
             event.ignore()
-            def shutdown():
-                if self.controller:
-                    self.controller.stop()
-                self.backend.disconnect()
-            def closed(_):
-                self.backend = self.controller = None
-                self.close()
-            self._work(shutdown, closed)
+            self._work(*device_shutdown(self))
             return
         self.timer.stop()
         event.accept()

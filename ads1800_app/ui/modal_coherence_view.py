@@ -156,7 +156,8 @@ class CoherencePage(QWidget):
         session = panel.session
         mimo = panel.identification.currentIndex() == 1
         sensors = range(len(session.config.sensors)) if mimo else [max(0, panel.reference.currentIndex())]
-        relaxed = replace(settings, min_hits=1)
+        # Diagnostic of every point, including those left out of the fit.
+        relaxed = replace(settings, min_hits=1, excluded_points=())
         signature = self.source_signature()
 
         def work():

@@ -14,6 +14,7 @@ from scipy.optimize import least_squares, linear_sum_assignment
 from scipy.signal import find_peaks
 
 from ads1800_app.modal import ensemble, hit_spectra, exponential_alpha, FORCE_WINDOWS, RESPONSE_WINDOWS, ESTIMATORS
+from ads1800_app.modal_store import spectra_cache, treatment_signature
 
 
 @dataclass
@@ -35,6 +36,8 @@ class PostSettings:
     force_width: float | None = None
     force_taper: float | None = None
     estimator: str = 'H1'  # FRF estimator used for the fit and comparison
+    # Impact points left out by the user (geometry and captures unchanged).
+    excluded_points: tuple = ()
 
     def validate(self, nyquist):
         if not np.isfinite([self.fmin, self.fmax, self.prominence_db, self.min_coherence, self.exponential_end]).all():
@@ -43,6 +46,8 @@ class PostSettings:
             raise ValueError('Escolha uma faixa positiva, abaixo ou igual a Nyquist.')
         if not 1 <= self.max_modes <= 12 or not 1 <= self.min_hits <= 10000:
             raise ValueError('Use 1 a 12 modos e pelo menos uma batida aceita.')
+        if not all(isinstance(p, str) for p in self.excluded_points):
+            raise ValueError('Pontos excluídos devem ser identificados pelo nome.')
         if not 0 <= self.min_coherence <= 1 or not 0 < self.exponential_end <= 1 or self.prominence_db <= 0:
             raise ValueError('Coerência, resíduo exponencial ou proeminência inválidos.')
         if self.response_window is not None and self.response_window not in RESPONSE_WINDOWS:
@@ -111,20 +116,29 @@ def prepare_data(session, settings, sensor=0):
         raise ValueError('A faixa do ajuste deve ficar dentro da banda confirmada no assistente.')
     alpha = exponential_alpha(c)
     ids, counts, frfs, coherences, sources, warnings = [], [], [], [], [], []
+    excluded = set(settings.excluded_points)
     for name, *_ in c.points:
+        if name in excluded:
+            warnings.append(f'{name}: excluído pelo usuário.')
+            continue
         records = [r for r in session.records if r['point'] == name and r['status'] == 'aceita']
         if len(records) < settings.min_hits:
             warnings.append(f'{name}: excluído ({len(records)} batidas aceitas; mínimo {settings.min_hits}).')
             continue
         hits = []
         for record in records:
-            with np.load(session.directory/record['file'], allow_pickle=False) as saved:
-                f = saved['force_N'].copy()
-                a = (saved['acceleration_m_s2'] if sensor == 0 else saved['accelerations_m_s2'][:, sensor]).copy()
-            if f.shape != (c.n,) or a.shape != (c.n,) or not np.isfinite([f, a]).all():
-                raise ValueError(f'{name}: captura inválida.')
-            F, A, _, _ = hit_spectra(c, f, a)
-            hits.append({'F': F, 'A': A})
+            def recompute(record=record):
+                saved = session.read_capture(record['file'], ('force_N', 'acceleration_m_s2' if sensor == 0 else 'accelerations_m_s2'))
+                f = np.array(saved['force_N'], float)
+                a = np.array(saved['acceleration_m_s2'] if sensor == 0 else saved['accelerations_m_s2'][:, sensor], float)
+                if f.shape != (c.n,) or a.shape != (c.n,) or not np.isfinite([f, a]).all():
+                    raise ValueError(f'{name}: captura inválida.')
+                F, A, _, _ = hit_spectra(c, f, a)
+                return {'F': F, 'A': A}
+            # Spectra are always recomputed from the raw record with this treatment;
+            # the cache only avoids repeating it while the treatment stays the same.
+            hits.append(dict(spectra_cache.get(('bruto', str(session.directory/record['file']), sensor,
+                                                treatment_signature(c)), recompute)))
             sources.append({'point': name, 'file': record['file'], 'accelerometer': sensor_name})
             issues = record.get('sensors', {}).get(sensor_name, record).get('issues', [])
             if issues:

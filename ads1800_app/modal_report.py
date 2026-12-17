@@ -113,6 +113,7 @@ def generate_report(session, result, path, identification='MISO', reference=0):
             ['Equipamento/origem', session.metadata.get('mode', 'Não informado')],
             ['Arquivo importado', session.metadata.get('source', 'Não se aplica')],
             ['Identificação', identification], ['Referência', reference_label],
+            ['Pontos excluídos pelo usuário', ', '.join(result.get('excluded_points') or []) or 'Nenhum'],
             ['Método', result['method']], ['Biblioteca', str(result.get('library', 'Método interno'))],
             ['Batidas utilizadas no ajuste', len(used_sources)],
             ['Amostragem [Hz]', number(c.sample_rate)], ['Duração por captura [s]', number(c.duration)],

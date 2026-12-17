@@ -7,7 +7,8 @@ from PyQt6.QtCore import QPointF, Qt, QTimer, QRectF
 from PyQt6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QDoubleSpinBox, QSpinBox, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
-    QComboBox, QSplitter, QSlider, QTabWidget, QFileDialog, QGroupBox, QCheckBox, QMessageBox)
+    QComboBox, QSplitter, QSlider, QTabWidget, QFileDialog, QGroupBox, QCheckBox, QMessageBox,
+    QListWidget, QListWidgetItem)
 
 from ads1800_app.modal_post import (PostSettings, StabilitySettings, prepare_data, fit_modes, export_results,
                                     average_frf_magnitude, mac_pairs)
@@ -111,6 +112,7 @@ class PostPanel(QWidget):
         grid.addWidget(QLabel('Tolerâncias entre ordens adjacentes'), 6, 2)
         grid.addLayout(tolerances, 7, 2)
         grid.addWidget(self.make_treatment(), 8, 0, 1, 3)
+        grid.addWidget(self.make_point_selection(), 9, 0, 1, 3)
         layout.addWidget(self.controls)
         reference_row = QHBoxLayout()
         self.identification = QComboBox()
@@ -246,6 +248,91 @@ class PostPanel(QWidget):
         splitter.setSizes([460, 800])
         layout.addWidget(splitter, 1)
 
+    def make_point_selection(self):
+        """Impact points used by the fit, MAC, mean FRF and report.
+
+        Unchecked points keep their geometry and captures; the choice is saved
+        with the test (``post_excluded_points``) and restored on opening."""
+        box = QGroupBox('Pontos usados no pós-processamento')
+        row = QHBoxLayout(box)
+        self.point_list = QListWidget()
+        self.point_list.setFlow(QListWidget.Flow.LeftToRight)
+        self.point_list.setWrapping(True)
+        self.point_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.point_list.setMaximumHeight(78)
+        self.point_list.itemChanged.connect(self.points_changed)
+        row.addWidget(self.point_list, 1)
+        buttons = QVBoxLayout()
+        for text, state in (('Todos', True), ('Nenhum', False)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda _=False, state=state: self.check_all_points(state))
+            buttons.addWidget(button)
+        row.addLayout(buttons)
+        self.points_label = QLabel()
+        row.addWidget(self.points_label)
+        return box
+
+    def fill_points(self):
+        """(Re)build the list; counts follow the accepted hits."""
+        self.point_list.blockSignals(True)
+        self.point_list.clear()
+        if self.session:
+            excluded = set(getattr(self.session, 'metadata', {}).get('post_excluded_points', []))
+            for name, *_ in self.session.config.points:
+                item = QListWidgetItem()
+                item.setData(Qt.ItemDataRole.UserRole, name)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Unchecked if name in excluded else Qt.CheckState.Checked)
+                self.point_list.addItem(item)
+        self.point_list.blockSignals(False)
+        self.update_point_counts()
+
+    def update_point_counts(self):
+        if not self.session:
+            self.points_label.setText('')
+            return
+        counts = {}
+        for record in getattr(self.session, 'records', []):
+            if record['status'] == 'aceita':
+                counts[record['point']] = counts.get(record['point'], 0)+1
+        self.point_list.blockSignals(True)
+        for i in range(self.point_list.count()):
+            item = self.point_list.item(i)
+            name = item.data(Qt.ItemDataRole.UserRole)
+            item.setText(f'{name} ({counts.get(name, 0)})')
+        self.point_list.blockSignals(False)
+        used = len(self.selected_points())
+        self.points_label.setText(f'{used} de {self.point_list.count()} pontos\n(entre parênteses:\nbatidas aceitas)')
+
+    def selected_points(self):
+        return [self.point_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.point_list.count())
+                if self.point_list.item(i).checkState() == Qt.CheckState.Checked]
+
+    def excluded_points(self):
+        return tuple(self.point_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.point_list.count())
+                     if self.point_list.item(i).checkState() != Qt.CheckState.Checked)
+
+    def check_all_points(self, state):
+        self.point_list.blockSignals(True)
+        for i in range(self.point_list.count()):
+            self.point_list.item(i).setCheckState(Qt.CheckState.Checked if state else Qt.CheckState.Unchecked)
+        self.point_list.blockSignals(False)
+        self.points_changed()
+
+    def points_changed(self, *_):
+        if self.session:
+            excluded = list(self.excluded_points())
+            if excluded != self.session.metadata.get('post_excluded_points', []):
+                self.session.metadata['post_excluded_points'] = excluded
+                try:
+                    self.session.save_manifest()
+                except OSError as exc:
+                    self.owner.error(exc)
+        self.view.excluded = set(self.excluded_points())
+        self.view.update()
+        self.update_point_counts()
+        self.invalidate()
+
     def make_treatment(self):
         """Treatment recomputed from the raw signals; the test itself is unchanged."""
         box = QGroupBox('Tratamento dos sinais no pós-processamento — recalculado dos sinais brutos, '
@@ -328,7 +415,7 @@ class PostPanel(QWidget):
 
     def settings(self):
         return PostSettings(**{k: w.value() for k, w in self.fields.items()}, **self.treatment_values(),
-                            estimator=self.estimator.currentText())
+                            estimator=self.estimator.currentText(), excluded_points=self.excluded_points())
 
     def treatment_changed(self, *_):
         t = self.treatment
@@ -375,6 +462,8 @@ class PostPanel(QWidget):
                 self.fields['fmin'].setValue(session.config.analysis_band[0])
                 self.fields['fmax'].setValue(session.config.analysis_band[1])
             self.load_treatment(session.config)
+        self.fill_points()
+        self.view.excluded = set(self.excluded_points())
         self.invalidate()
 
     def reference_changed(self, *_):
@@ -410,6 +499,8 @@ class PostPanel(QWidget):
         self.report_button.setEnabled(False)
         if hasattr(self, 'coherence'):
             self.coherence.on_invalidate()
+        if hasattr(self, 'point_list'):
+            self.update_point_counts()
 
     def update_markers(self, frequencies):
         for canvas in [self.comparison, self.comparison_secondary, *[self.owner.plots[key] for key in ('fft_force', 'fft_acceleration', 'frf', 'phase', 'coherence')]]:
@@ -472,8 +563,13 @@ class PostPanel(QWidget):
         stability = StabilitySettings(frequency_tolerance=self.stability_fields['frequency_tolerance'].value()/100,
                                       damping_tolerance=self.stability_fields['damping_tolerance'].value()/100,
                                       min_mac=self.stability_fields['min_mac'].value())
-        self.owner.work(lambda: identify_ema(prepare_data(session, settings, sensor), settings, seeds, order, stability)
-                        if engine == 0 else fit_modes(prepare_data(session, settings, sensor), settings, seeds), self.display)
+        def run():
+            data = prepare_data(session, settings, sensor)
+            result = (identify_ema(data, settings, seeds, order, stability) if engine == 0
+                      else fit_modes(data, settings, seeds))
+            result['excluded_points'] = list(settings.excluded_points)
+            return result
+        self.owner.work(run, self.display)
 
     def display(self, result):
         self.computing = False

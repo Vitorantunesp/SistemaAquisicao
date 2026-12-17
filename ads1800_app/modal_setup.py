@@ -4,10 +4,12 @@ Pilot records stay at their original rate. Polyphase resampling only predicts
 the proposed configuration; new measurements at that rate must confirm it.
 """
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
 import json
 import math
+import shutil
 
 import numpy as np
 from scipy.ndimage import uniform_filter1d
@@ -441,7 +443,7 @@ class GrowingRecord:
 
     def update(self, rows):
         new = rows[self.count:]
-        if new:
+        if len(new):
             block = np.asarray(new, float)
             if self.buffer is None:
                 self.buffer = np.empty((max(1024, 2*len(block)), block.shape[1]))
@@ -793,3 +795,96 @@ class TwoHitStudy(CalibrationStudy):
             np.savez_compressed(Path(directory)/'coerencia.npz',
                 frequency=self.coherence_result['frequency'], coherence=self.coherence_result['coherence'],
                 usable=self.coherence_result['usable'])
+
+
+SAVED_SETUP_FOLDER = '_assistente'
+
+
+class SavedSetup:
+    """A confirmed assistant result loaded from a configuration file.
+
+    It offers what a new test needs from a study (``recommendation.config``,
+    ``matches``, ``report``, ``save``), without the live measurement: the
+    report and, if the folder next to the file still exists, the original
+    signals are copied into the new test.
+    """
+    validated = True
+
+    def __init__(self, report, source=None, data_folder=None):
+        if not isinstance(report, dict) or not report.get('validated') or 'recommendation' not in report:
+            raise ValueError('O arquivo não contém uma configuração confirmada pelo assistente.')
+        recommendation = dict(report['recommendation'])
+        recommendation['config'] = ModalConfig.from_dict(recommendation['config'])
+        recommendation['config'].validate()
+        if recommendation.get('blockers'):
+            raise ValueError('A configuração salva do assistente tem bloqueios.')
+        self.recommendation = SetupRecommendation(**recommendation)
+        self.source_report = report
+        self.source = str(source) if source else None
+        self.data_folder = Path(data_folder) if data_folder else None
+        self.saved_at = report.get('saved_at')
+
+    def matches(self, config, keys=None):
+        mine, theirs = asdict(config), asdict(self.recommendation.config)
+        if keys is not None:
+            mine, theirs = ({k: values[k] for k in keys} for values in (mine, theirs))
+        return json.dumps(mine, sort_keys=True) == json.dumps(theirs, sort_keys=True)
+
+    def report(self):
+        report = dict(self.source_report)
+        report['loaded_from_file'] = dict(file=self.source, saved_at=self.saved_at,
+                                          signals_copied=bool(self.data_folder and self.data_folder.is_dir()))
+        return report
+
+    def save(self, directory):
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=False)
+        if self.data_folder and self.data_folder.is_dir():
+            for item in self.data_folder.iterdir():
+                if item.is_file() and item.suffix == '.npz':
+                    shutil.copy2(item, directory/item.name)
+        (directory/'configuracao.json').write_text(json.dumps(self.report(), ensure_ascii=False, indent=2,
+                                                              allow_nan=False), encoding='utf-8')
+
+
+def save_configuration(path, config, study=None):
+    """Write ``modal.json``: the complete configuration (values without a form
+    field included) and, when ``study`` confirmed it, the assistant report.
+    The assistant's signals go to ``<name>_assistente/`` next to the file.
+    """
+    path = Path(path)
+    payload = asdict(config)
+    folder = path.with_name(path.stem+SAVED_SETUP_FOLDER)
+    if study is not None:
+        report = dict(study.report())
+        report['saved_at'] = datetime.now().astimezone().isoformat(timespec='seconds')
+        payload['assistente'] = report
+        temporary = folder.with_name(folder.name+'.tmp')
+        shutil.rmtree(temporary, ignore_errors=True)
+        study.save(temporary)
+        shutil.rmtree(folder, ignore_errors=True)
+        temporary.rename(folder)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+    return folder if study is not None else None
+
+
+def load_configuration(path):
+    """(config, SavedSetup or None, warning) from a ``modal.json``.
+
+    Files without the assistant (and from earlier versions) load as before.
+    The assistant is kept only if it confirmed exactly these acquisition values.
+    """
+    path = Path(path)
+    payload = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(payload, dict):
+        raise ValueError('Arquivo de configuração inválido.')
+    report = payload.pop('assistente', None)
+    config = ModalConfig.from_dict(payload)
+    config.validate()
+    if report is None:
+        return config, None, ''
+    try:
+        saved = SavedSetup(report, path, path.with_name(path.stem+SAVED_SETUP_FOLDER))
+    except (TypeError, ValueError, KeyError) as exc:
+        return config, None, f'Resultado do assistente ignorado: {exc}'
+    return config, saved, ''

@@ -3,7 +3,6 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 import queue
-import threading
 import uuid
 
 import numpy as np
@@ -13,6 +12,7 @@ from PyQt6.QtWidgets import QApplication, QDialog, QDoubleSpinBox, QFileDialog, 
 from ads1800_app.config import ExperimentConfig
 from ads1800_app.controller import AcquisitionController
 from ads1800_app.modal import ImpactCapture, ModalConfig, hit_spectra, windows
+from ads1800_app.ui.workers import drain, start_worker
 from ads1800_app.modal_coherence import project_setup_record, spectrum_density
 from ads1800_app.modal_setup import SetupSettings, TwoHitStudy, two_hit_metrics, confirmation_capture, GrowingRecord
 from ads1800_app.ui.plots import DisplayBuffer
@@ -50,10 +50,15 @@ class ModalSetupDialog(QDialog):
                               ('impacts_enabled', 'period', 'impact_start') if hasattr(backend, name)}
         self.updating_windows = False
         self.window_error = False
+        self.resume_phase = None
+        self.series_dirty = False
         build_setup_layout(self)
-        for control in (self.fmin, self.fmax, self.observation, self.detection, self.hits,
-                        self.peak_tolerance, self.decay_tolerance):
+        for control in (self.fmin, self.fmax, self.observation, self.detection):
             control.valueChanged.connect(self.settings_changed)
+        # Number of hits and tolerances only judge hits already measured: they
+        # are re-evaluated (paused or finished) instead of discarding the hits.
+        for control in (self.hits, self.peak_tolerance, self.decay_tolerance):
+            control.valueChanged.connect(self.criteria_changed)
         self.sensor.currentIndexChanged.connect(self.settings_changed)
         self.point.currentIndexChanged.connect(self.settings_changed)
         self.view.currentIndexChanged.connect(self.redraw)
@@ -98,15 +103,75 @@ class ModalSetupDialog(QDialog):
         self.redraw()
         self.refresh()
 
+    REVIEW_PHASES = ('paused', 'monitor', 'finished', 'needs_restart')
+
+    def criteria_changed(self, *_):
+        """Hits required and tolerances: re-judge the hits already measured
+        (in the background, like the coherence criteria) instead of
+        discarding them."""
+        study = self.study
+        if not study:
+            return self.settings_changed()
+        study.required_hits = int(self.hits.value())
+        study.peak_tolerance = self.peak_tolerance.value()/100
+        study.tolerance = self.decay_tolerance.value()/100
+        if study.recommendation and study.confirmations and not study.recommendation.blockers \
+                and self.phase not in ('changed', 'error'):
+            self.series_dirty = True
+            study.validated = False
+            self.schedule_evaluation()
+        self.redraw()
+        self.refresh()
+
+    def can_pause(self):
+        return not self.busy and self.phase in ('noise_first', 'first', 'noise_second', 'second')
+
+    def can_resume(self):
+        if self.busy or self.phase not in self.REVIEW_PHASES or not self.study:
+            return False
+        rec = self.study.recommendation
+        if self.phase == 'paused':
+            return True
+        # Finished: continue the same series when more hits are now required.
+        return bool(rec and not rec.blockers and not self.study.validated and self.study.confirmations)
+
+    def toggle_pause(self):
+        if self.can_pause():
+            self.pause()
+        elif self.can_resume():
+            self.resume()
+
+    def pause(self):
+        """Stop acquiring; every measured hit and the suggestion are kept."""
+        if not self.can_pause():
+            return
+        has_rec = bool(self.study and self.study.recommendation and not self.study.recommendation.blockers)
+        self.resume_phase = 'second' if has_rec else 'first'
+        if self.capture:
+            self.capture.cancel()
+        self.capture = None
+        self.generation += 1  # blocks already queued are ignored
+        self.phase = 'paused'
+        self.status.setText('Assistente pausado. As batidas medidas foram mantidas; ajuste janelas, critérios, '
+                            'tolerâncias ou número de batidas e clique em Continuar.')
+        if self.controller and self.controller.running:
+            self._work(self.controller.stop, lambda _: self.refresh())
+        self.refresh()
+
+    def resume(self):
+        if not self.can_resume():
+            return
+        if self.phase == 'paused' and self.resume_phase == 'first':
+            # Nothing measured yet besides noise: listen again from the start.
+            self.phase = 'idle'
+            self.restart()
+            return
+        self.begin_second(keep=True)
+
     def _work(self, action, done):
         self.busy = True
         self.refresh()
-        def worker():
-            try:
-                self.events.put(('done', done, action()))
-            except Exception as exc:
-                self.events.put(('error', exc))
-        threading.Thread(target=worker, daemon=True).start()
+        start_worker(self.events, action, done)
 
     def _start_stream(self, config, phase, started):
         config.validate()
@@ -173,13 +238,18 @@ class ModalSetupDialog(QDialog):
         except Exception as exc:
             self.fail(exc)
 
-    def begin_second(self):
+    def begin_second(self, keep=False):
+        """Measure noise at the final rate, then arm the verification hits.
+
+        ``keep`` (continuing after a pause or a criteria change) preserves the
+        series measured so far."""
         if self.busy or not self.study or not self.study.recommendation:
             return
         try:
             if self.study.recommendation.blockers:
                 raise ValueError('\n'.join(self.study.recommendation.blockers))
-            self.study.reset_confirmation()
+            if not keep:
+                self.study.reset_confirmation()
             self.quality_label.setText(f'Conferência em andamento: faltam {self.study.missing_hits()} batidas consistentes.')
             self.quality_label.setStyleSheet('color: #92400e;')
             self.noise_blocks, self.noise_count = [], 0
@@ -214,11 +284,7 @@ class ModalSetupDialog(QDialog):
         self.status.setText(f'Aguardando repouso. Detecção da {which}: {threshold:.4g} N.')
 
     def poll(self):
-        for _ in range(100):
-            try:
-                event = self.events.get_nowait()
-            except queue.Empty:
-                break
+        for event in drain(self.events, 100):
             try:
                 if event[0] == 'done':
                     self.busy = False
@@ -421,8 +487,13 @@ class ModalSetupDialog(QDialog):
         self.status.setText('Reavaliando as batidas com os novos critérios…')
         self.evaluating = True
 
+        regroup, self.series_dirty = self.series_dirty, False
+
         def evaluate():
             try:
+                if regroup:
+                    # New tolerances or hit count: choose the consistent group again.
+                    study._update_from_series()
                 return study.evaluate_quality()
             finally:
                 self.evaluating = False
@@ -431,7 +502,16 @@ class ModalSetupDialog(QDialog):
             if self.study is not study:
                 return
             self.update_results()
-            if study.confirmations:
+            if regroup:
+                self.populate_window_controls()
+            if self.phase == 'monitor' and not study.validated:
+                self.phase = 'finished'
+            elif self.phase == 'finished' and study.validated:
+                self.phase = 'monitor'
+            if regroup and not study.validated and study.missing_hits():
+                self.status.setText(f'Critérios alterados: faltam {study.missing_hits()} batidas consistentes. '
+                                    'Clique em Continuar para medir mais.')
+            elif study.confirmations:
                 self.status.setText('Configuração aprovada com os critérios atuais.' if study.validated else
                                     'Configuração não aprovada: '+' '.join(study.confirmations[-1]['issues']))
             else:
@@ -619,7 +699,13 @@ class ModalSetupDialog(QDialog):
             control.setEnabled(available and self.phase not in ('first', 'second', 'analyzing'))
         has_rec = bool(self.study and self.study.recommendation)
         # Criteria stay editable during their own background re-evaluation.
-        editable = (available or self.evaluating) and self.phase in ('idle', 'monitor', 'finished', 'needs_restart')
+        editable = (available or self.evaluating) and self.phase in ('idle', 'monitor', 'finished', 'needs_restart', 'paused')
+        for control in (self.hits, self.peak_tolerance, self.decay_tolerance):
+            control.setEnabled((available or self.evaluating) and self.phase not in ('first', 'second', 'analyzing', 'starting',
+                                                                                     'noise_first', 'noise_second'))
+        resumable = self.can_resume()
+        self.pause_button.setText('Continuar' if resumable else 'Pausar')
+        self.pause_button.setEnabled(self.can_pause() or resumable)
         for control in (self.coherence_threshold, self.coherence_fraction):
             control.setEnabled(editable)
         for control in (self.force_window, self.response_window):
@@ -627,7 +713,7 @@ class ModalSetupDialog(QDialog):
         self.force_width.setEnabled(editable and has_rec and self.force_window.currentText() in ('Força', 'Tukey adaptativa'))
         self.exponential_end.setEnabled(editable and has_rec and self.response_window.currentText() == 'Exponencial')
         self.retry_button.setEnabled(available and has_rec and not self.study.recommendation.blockers and
-                                     self.phase in ('monitor', 'finished', 'error', 'second'))
+                                     self.phase in ('monitor', 'finished', 'error', 'second', 'paused'))
         self.export_button.setEnabled(available and has_rec)
         self.apply_button.setEnabled(available and not self.window_error and bool(self.study and self.study.validated))
 

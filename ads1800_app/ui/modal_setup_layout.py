@@ -174,6 +174,11 @@ def build_setup_layout(owner):
     owner.status.setWordWrap(True)
     root.addWidget(owner.status)
     actions = QHBoxLayout()
+    owner.pause_button = QPushButton('Pausar')
+    owner.pause_button.setToolTip('Para a aquisição sem perder as batidas medidas, para ajustar janelas, '
+                                  'critérios, tolerâncias e número de batidas. Continuar retoma a contagem.')
+    owner.pause_button.clicked.connect(owner.toggle_pause)
+    actions.addWidget(owner.pause_button)
     owner.retry_button = QPushButton('Nova série de conferência')
     owner.retry_button.clicked.connect(owner.new_series)
     actions.addWidget(owner.retry_button)
